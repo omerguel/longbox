@@ -19,6 +19,7 @@ use crate::strip::{PAGE, Scrub, Strip};
 use coffee::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -293,6 +294,7 @@ impl App {
         self.reader.open(Some(home), self.shelves.thick(&path));
         self.shelves.keys = None;
         self.shelves.press = None;
+        self.fit_menus(cx);
     }
 
     /// A place outside of the window: below it, or at the side where the next pages are.
@@ -316,6 +318,15 @@ impl App {
         self.stop_archive();
         self.reader.home = Some(self.beside(true)).map(|p| if self.reader.backwards { Place { x: self.reader.w - p.x - p.w, ..p } } else { p });
         self.reader.thick = 3.0;
+        self.fit_menus(cx);
+    }
+
+    /// With pages from right to left, the left arrow of the Go menu goes on.
+    fn fit_menus(&self, cx: &mut Cx) {
+        let back = self.reader.is_open() && self.reader.backwards;
+        if BACK.swap(back, Ordering::Relaxed) != back {
+            cx.menus_from(&cx.entity::<App>(), menus);
+        }
     }
 
     /// The comic after the open one on the shelf.
@@ -345,6 +356,7 @@ impl App {
         self.shelves.pointer = None;
         self.scrub = None;
         self.wants_bar = false;
+        self.fit_menus(cx);
         cx.blur();
     }
 
@@ -484,6 +496,7 @@ impl App {
         let mut r = self.store.records.get(&self.reader.path).cloned().unwrap_or_default();
         r.back = self.reader.backwards;
         self.put_record(r, cx);
+        self.fit_menus(cx);
     }
 
     fn near(&mut self, on: bool, cx: &mut Cx) {
@@ -1145,7 +1158,10 @@ impl View for App {
             .when(!cx.is_headless(), |n| n.bg(rgb(0x1c1512)))
             .on_drop(|this: &mut App, e, cx| {
                 this.shelves.takes = false;
-                this.add(e.paths.iter().cloned().collect(), cx);
+                // A drag in the window, of a page for example, brings no files.
+                if !e.paths.is_empty() {
+                    this.add(e.paths.iter().cloned().collect(), cx);
+                }
             })
             .on_drag_over(|this: &mut App, e, _| {
                 if !e.paths.is_empty() || e.phase == Phase::Ended {
@@ -1173,9 +1189,13 @@ impl View for App {
                 }
             })
             .on_any_key(|this: &mut App, e, cx| {
-                // Letters start a search.
                 let types = !e.text.is_empty() && e.text.chars().all(|c| !c.is_control()) && !e.mods.cmd && !e.mods.ctrl;
-                if types && !this.reader.is_open() && !this.comics.is_empty() {
+                if this.reader.is_open() {
+                    if types && !e.repeat && e.text.eq_ignore_ascii_case("b") {
+                        this.flip_mark(cx);
+                    }
+                } else if types && !this.comics.is_empty() {
+                    // Letters start a search.
                     let query = format!("{}{}", this.query, e.text);
                     let n = query.len();
                     this.set_query(query, cx);
@@ -1225,64 +1245,70 @@ impl App {
     }
 }
 
+/// Whether the arrows of the Go menu are the ones of a comic from right to left.
+static BACK: AtomicBool = AtomicBool::new(false);
+
 fn menus(app: &Entity<App>, _cx: &mut Cx) -> Vec<Menu> {
     let reading = |a: &App| a.reader.is_open();
     let library = |a: &App| !a.reader.is_open();
+    let marked = |a: &App| a.reader.is_open() && !a.reader.marks.is_empty();
+    let (next, before) = if BACK.load(Ordering::Relaxed) { ("left", "right") } else { ("right", "left") };
     vec![
         Menu::app(),
         Menu::new("File")
             .item("Add Comics…", "cmd-o", app, |this: &mut App, _, cx| this.pick(cx))
             .separator()
-            .item("Library", "cmd-l", app, |this: &mut App, _, cx| this.close(cx))
-            .enabled(app, reading),
+            .item("Close", "cmd-w", app, |this: &mut App, _, cx| {
+                if this.reader.is_open() {
+                    this.close(cx);
+                } else {
+                    cx.close_window(cx.this_window());
+                }
+            }),
         Menu::edit()
             .separator()
             .item("Find", "cmd-f", app, |_: &mut App, _, cx| cx.focus("search"))
             .enabled(app, library),
         Menu::new("View")
-            .item("Single Page", "cmd-1", app, |this: &mut App, _, cx| this.set_single(true, cx))
-            .checked(app, |a: &App| a.store.single && !a.store.panels)
-            .item("Two Pages", "cmd-2", app, |this: &mut App, _, cx| this.set_single(false, cx))
-            .checked(app, |a: &App| !a.store.single && !a.store.panels)
-            .item("Panel by Panel", "cmd-3", app, |this: &mut App, _, cx| this.flip_panels(cx))
+            .item("Single Page", "cmd-1", app, |this: &mut App, _, cx| this.set_single(!this.store.single, cx))
+            .checked(app, |a: &App| a.store.single)
+            .item("Panel by Panel", "cmd-2", app, |this: &mut App, _, cx| this.flip_panels(cx))
             .checked(app, |a: &App| a.store.panels)
-            .separator()
-            .item("Right to Left", "", app, |this: &mut App, _, cx| this.flip_back(cx))
-            .checked(app, |a: &App| a.reader.is_open() && a.reader.backwards)
-            .enabled(app, reading)
-            .item("Page Strip", "cmd-t", app, |this: &mut App, _, cx| {
+            .item("Page Strip", "cmd-3", app, |this: &mut App, _, cx| {
                 this.store.strip = !this.store.strip;
                 this.changed(cx);
             })
             .checked(app, |a: &App| a.store.strip)
+            .item("Right to Left", "cmd-4", app, |this: &mut App, _, cx| this.flip_back(cx))
+            .checked(app, |a: &App| a.reader.is_open() && a.reader.backwards)
+            .enabled(app, reading)
             .separator()
-            .item("Actual Size", "cmd-0", app, |this: &mut App, _, cx| this.whole(cx))
             .item("Zoom In", "cmd-=", app, |this: &mut App, _, cx| this.near(true, cx))
             .item("Zoom Out", "cmd--", app, |this: &mut App, _, cx| this.near(false, cx))
+            .item("Actual Size", "cmd-0", app, |this: &mut App, _, cx| this.whole(cx))
             .separator()
-            .item("Enter Full Screen", "ctrl-cmd-f", app, |_: &mut App, _, cx| {
-                let window = cx.this_window();
-                cx.toggle_full_screen(window);
-            }),
+            .item("Enter Full Screen", "ctrl-cmd-f", app, |_: &mut App, _, cx| cx.toggle_full_screen(cx.this_window())),
         Menu::new("Go")
-            .item("Next", "", app, |this: &mut App, _, cx| this.turn(true, cx))
+            .item("Next Page", &format!("cmd-{next}"), app, |this: &mut App, _, cx| this.turn(true, cx))
             .enabled(app, reading)
-            .item("Previous", "", app, |this: &mut App, _, cx| this.turn(false, cx))
+            .item("Previous Page", &format!("cmd-{before}"), app, |this: &mut App, _, cx| this.turn(false, cx))
             .enabled(app, reading)
-            .item("First Page", "", app, |this: &mut App, _, cx| this.end(false, cx))
+            .item("First Page", "cmd-up", app, |this: &mut App, _, cx| this.end(false, cx))
             .enabled(app, reading)
-            .item("Last Page", "", app, |this: &mut App, _, cx| this.end(true, cx))
+            .item("Last Page", "cmd-down", app, |this: &mut App, _, cx| this.end(true, cx))
             .enabled(app, reading)
             .separator()
             .item("Bookmark", "cmd-d", app, |this: &mut App, _, cx| this.flip_mark(cx))
-            .checked(app, |a: &App| a.reader.has_mark())
+            .checked(app, |a: &App| a.reader.is_open() && a.reader.has_mark())
             .enabled(app, reading)
-            .item("Next Bookmark", "alt-cmd-right", app, |this: &mut App, _, cx| this.go_mark(true, cx))
-            .enabled(app, |a: &App| a.reader.is_open() && !a.reader.marks.is_empty())
-            .item("Previous Bookmark", "alt-cmd-left", app, |this: &mut App, _, cx| this.go_mark(false, cx))
-            .enabled(app, |a: &App| a.reader.is_open() && !a.reader.marks.is_empty())
+            .item("Next Bookmark", &format!("alt-cmd-{next}"), app, |this: &mut App, _, cx| this.go_mark(true, cx))
+            .enabled(app, marked)
+            .item("Previous Bookmark", &format!("alt-cmd-{before}"), app, |this: &mut App, _, cx| this.go_mark(false, cx))
+            .enabled(app, marked)
             .separator()
             .item("Next Comic", "cmd-]", app, |this: &mut App, _, cx| this.next_comic(cx))
+            .enabled(app, reading)
+            .item("Library", "cmd-l", app, |this: &mut App, _, cx| this.close(cx))
             .enabled(app, reading),
         Menu::window(),
     ]

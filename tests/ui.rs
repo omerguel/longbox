@@ -151,8 +151,21 @@ fn main() {
             // One page, two pages, and the zoom.
             t.key("cmd-1");
             assert_eq!(t.at(), (3, 7));
-            t.key("cmd-2");
+            t.key("cmd-1");
             assert_eq!(t.at(), (3, 5));
+            t.key("cmd-2");
+            assert!(t.app().reader.view.on);
+            t.key("cmd-2");
+            assert!(!t.app().reader.view.on);
+            t.key("b");
+            assert!(t.app().reader.has_mark());
+            t.key("b");
+            t.key("cmd-left");
+            assert_eq!(t.at(), (1, 5));
+            t.key("cmd-4");
+            t.key("cmd-left");
+            assert_eq!(t.at(), (3, 5), "from right to left, the left arrow goes on");
+            t.key("cmd-4");
             t.d.pinch(pt(550.0, 400.0), 2.0);
             t.rest();
             assert!(t.app().reader.lens.at > 1.5);
