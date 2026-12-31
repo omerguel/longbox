@@ -237,6 +237,17 @@ fn main() {
             app.update(t.d.cx(), |a, cx| a.open(shelf.join("Broken.cbz"), cx));
             t.until("a broken file", |a| a.reader.show == Stand::Off);
 
+            // With less motion, a comic is open and closed again after some pictures.
+            app.update(t.d.cx(), |a, _| a.still = true);
+            t.open(saga.clone());
+            app.update(t.d.cx(), |a, cx| a.turn(true, cx));
+            t.d.perf(3, Drive::Render);
+            assert!(t.app().reader.book.leaves.is_empty());
+            app.update(t.d.cx(), |a, cx| a.close(cx));
+            t.d.perf(3, Drive::Render);
+            assert!(t.app().reader.show == Stand::Off);
+            app.update(t.d.cx(), |a, _| a.still = false);
+
             // Nothing moves, so nothing draws.
             t.rest();
             let frames = t.d.frames_drawn();

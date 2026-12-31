@@ -319,8 +319,7 @@ impl App {
             self.fit_menus(cx);
             return;
         }
-        self.still = reduce_motion();
-        self.reader.still = self.still;
+        self.heed_motion();
         self.touch(&path);
         let home = self.shelves.home(&path).unwrap_or_else(|| self.beside(false));
         self.reader.open(Some(home), self.shelves.thick(&path));
@@ -351,6 +350,14 @@ impl App {
         self.reader.home = Some(self.beside(true)).map(|p| if self.reader.backwards { Place { x: self.reader.w - p.x - p.w, ..p } } else { p });
         self.reader.thick = 3.0;
         self.fit_menus(cx);
+    }
+
+    /// Whether the user wants less motion can change at any time. A test says it on its own.
+    fn heed_motion(&mut self) {
+        if self.clock.fixed.is_none() {
+            self.still = reduce_motion();
+        }
+        self.reader.still = self.still;
     }
 
     /// With pages from right to left, the left arrow of the Go menu goes on.
@@ -1382,7 +1389,7 @@ pub fn setup(cx: &mut Cx) -> Entity<App> {
     cx.spawn_app(move || covers::trim(&old), |_, _| {});
     // Folders may have changed while another app was in front.
     cx.on_activate(&app, |this: &mut App, cx| {
-        this.still = reduce_motion();
+        this.heed_motion();
         this.scan(cx);
     });
     cx.on_open_urls(&app, |this: &mut App, urls, cx| {

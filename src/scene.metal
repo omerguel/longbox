@@ -121,9 +121,15 @@ struct Shelf {
     float4 look;  // how much something from outside is over it, how dark it is, the density of the wood
 };
 
-// One texel for each pixel at the usual size of the display. The rows cut the wood, so the size of a
-// step cannot come from the pixel beside.
-static float3 tex_wall(texture2d<float> wood, float2 uv, float px) { return wood.sample(tile_s, uv, level(clamp(log2(2.0 / px), 0.0, 4.0))).rgb; }
+// The wood of a board. Its picture repeats after 1024 points, so two parts of it take turns along the
+// board, at places that do not repeat.
+static float3 veneer(texture2d<float> wood, float2 uv, float px, float row) {
+    // The rows cut the wood, so the size of a step cannot come from the pixel beside.
+    level at = level(clamp(log2(2.0 / px), 0.0, 4.0));
+    float turn = smoothstep(0.36, 0.64, noise(float2(uv.x * 1.37 + row * 0.71, row), float2(4096.0), 11.0));
+    float3 a = turn < 1.0 ? wood.sample(tile_s, uv, at).rgb : 0.0, b = turn > 0.0 ? wood.sample(tile_s, float2(uv.x * 0.93 + 0.41, uv.y + 0.53), at).rgb : 0.0;
+    return mix(a, b, turn);
+}
 
 vertex Out plane_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]]) {
     Out o;
@@ -148,7 +154,7 @@ fragment float4 shelf_f(Out in [[stage_in]], constant Shelf &s [[buffer(0)]], te
     float lamp = mix(1.20, 0.60, smoothstep(0.0, 1.35, far));
     float3 c;
     if (v < wall) {
-        c = tex_wall(wood, g, px);
+        c = veneer(wood, g, px, n + 60.0);
         float up = v / px, down = (wall - v) / px;
         // The board above keeps the light away, and the corner at the board below is dark too.
         float shade = 1.0 - 0.66 * exp(-up / 11.0) - 0.30 * exp(-up / 52.0);
@@ -159,14 +165,14 @@ fragment float4 shelf_f(Out in [[stage_in]], constant Shelf &s [[buffer(0)]], te
     } else if (v < wall + T) {
         float t = (v - wall) / T;
         float2 u = float2(p.x * 0.9 + slide * 900.0, (n * 0.61 + 0.2) * size.y + t * 60.0) / size;
-        c = tex_wall(wood, u, px) * float3(1.62, 1.50, 1.36);
+        c = veneer(wood, u, px, n + 160.0) * float3(1.62, 1.50, 1.36);
         c *= mix(0.30, 1.02, pow(t, 0.75)) * lamp;
         // Its polish gives a little of the lamp back.
         c += float3(0.05, 0.042, 0.034) * smoothstep(0.35, 1.0, t) * exp(-x * x * 3.0) * lamp;
     } else {
         float t = (v - wall - T) / F, d = (v - wall - T) / px;
         float2 u = float2(p.x + slide * 1300.0, (n * 0.23 + 0.55) * size.y + d * 2.0) / size;
-        c = tex_wall(wood, u, px) * float3(1.84, 1.70, 1.52);
+        c = veneer(wood, u, px, n + 160.0) * float3(1.84, 1.70, 1.52);
         // The edge is a little round: light above, dark below.
         c *= mix(1.10, 0.62, smoothstep(0.0, 1.0, t)) * lamp;
         c += float3(1.0, 0.86, 0.68) * (0.20 * exp(-d * d * 1.4) + 0.028 * exp(-d / 3.0)) * lamp;
