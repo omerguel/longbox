@@ -1,11 +1,14 @@
-pub mod app;
-pub mod archive;
-pub mod book;
-pub mod chrome;
-pub mod decode;
+pub mod hands;
+pub mod leaves;
+pub mod lens;
+pub mod motion;
+pub mod objc;
+pub mod panels;
+pub mod picture;
+pub mod press;
 pub mod reader;
-pub mod shelf;
-pub mod store;
-pub mod texture;
+pub mod turn;
+pub mod view;
 
-pub use app::{App, setup};
+#[cfg(test)]
+mod reader_tests;
