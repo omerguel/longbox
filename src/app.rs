@@ -656,6 +656,9 @@ impl App {
         if std::mem::take(&mut self.reader.wants_next) {
             self.next_comic(cx);
         }
+        if self.reader.show == Stand::Off && self.archive.is_some() {
+            self.stop_archive();
+        }
         let r = &mut self.reader;
         // The strip does not come while the book flies.
         let strip = r.is_open() && r.show == Stand::On && (r.fly.at >= 1.0 || r.follows) && r.lens.is_whole() && (self.strip.is_wanted() || self.store.strip);
