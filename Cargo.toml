@@ -1,0 +1,20 @@
+[package]
+name = "longbox"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+instant-coffee = "0.1.2"
+
+[profile.dev]
+opt-level = 1
+
+[[test]]
+name = "ui"
+harness = false
+
+[package.metadata.coffee]
+name = "Longbox"
+bundle-id = "local.longbox"
+icon = "bundle/AppIcon.icns"
+info-plist = "bundle/Info.plist"
