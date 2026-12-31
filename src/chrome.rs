@@ -12,12 +12,18 @@ const LCD_INK: u32 = 0x2f3325;
 /// The height of a key, and of the display.
 const KEY: f32 = 26.0;
 const LCD: f32 = 44.0;
+/// The height of the part of the display that takes a hand, and the room for the handle at its two ends.
+const GROOVE: f32 = 25.0;
+const END: f32 = 14.0;
 
 /// The keys of the toolbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     Add,
     Library,
+    Farther,
+    Whole,
+    Nearer,
     One,
     Two,
     Panels,
@@ -28,6 +34,8 @@ pub enum Key {
 enum Glyph {
     Plus,
     Books,
+    /// A magnifier with a minus, an equals sign or a plus.
+    Lens(Key),
     One,
     Two,
     Panels,
@@ -77,6 +85,8 @@ struct Look {
     down: f32,
     lit: f32,
     awake: f32,
+    /// How much it can do something now.
+    able: f32,
 }
 
 /// The bed of a key: metal that comes out of the plate, or goes into it.
@@ -111,13 +121,14 @@ fn paint_glyph(c: &mut Canvas, b: Rect, g: Glyph, l: Look) {
     let (w, h) = match g {
         Glyph::Plus => (11.0, 11.0),
         Glyph::Books => (15.0, 13.0),
+        Glyph::Lens(_) => (15.0, 15.0),
         Glyph::One => (10.0, 13.0),
         Glyph::Two => (17.0, 12.0),
         Glyph::Panels => (13.0, 13.0),
         Glyph::Ribbon(_) => (9.0, 14.0),
     };
     let (x, y) = ((b.x + (b.w - w) / 2.0).round(), (b.y + (b.h - h) / 2.0).round());
-    let ink = mix(0x3b3f45, 0x16181b, l.down).alpha(lerp(0.5, 1.0, l.awake));
+    let ink = mix(0x3b3f45, 0x16181b, l.down).alpha(lerp(0.5, 1.0, l.awake) * lerp(0.34, 1.0, l.able));
     // First the light below its lines, then the lines.
     for (dy, color) in [(1.0, light(0.75 * (1.0 - l.down))), (0.0, ink)] {
         let y = y + dy;
@@ -133,6 +144,19 @@ fn paint_glyph(c: &mut Canvas, b: Rect, g: Glyph, l: Look) {
                     bar(dx, dy, w, 11.0 - dy);
                 }
                 bar(0.0, 12.0, 15.0, 1.0);
+            }
+            Glyph::Lens(what) => {
+                bar(4.0, 6.0, 5.0, 1.0);
+                match what {
+                    Key::Nearer => {
+                        bar(6.0, 4.0, 1.0, 2.0);
+                        bar(6.0, 7.0, 1.0, 2.0);
+                    }
+                    Key::Whole => bar(4.0, 8.0, 5.0, 1.0),
+                    _ => {}
+                }
+                c.stroke_rect_curve(Rect::new(x, y, 13.0, 13.0), 6.5, Curve::Circular, 1.5, color);
+                c.line(pt(x + 10.9, y + 10.9), pt(x + 14.4, y + 14.4), 2.4, color);
             }
             Glyph::One => c.stroke_rect(Rect::new(x, y, 10.0, 13.0), 0.0, 1.0, color),
             Glyph::Two => {
@@ -264,19 +288,47 @@ fn paint_aqua(c: &mut Canvas, b: Rect, l: Look) {
     c.rect_gradient_curve(top, top.h / 2.0, Curve::Circular, &down(&[(0.0, light(0.88 - 0.35 * d)), (1.0, light(0.20))]));
 }
 
+/// The handle on the groove: a small block of metal with three ridges for the finger. `near` is how much the
+/// pointer is there, and `held` how much a hand has it.
+fn paint_handle(c: &mut Canvas, at: Point, size: f32, near: f32, held: f32, awake: f32) {
+    let k = size * (1.0 + 0.10 * held);
+    let (w, h) = (21.0 * k, 15.0 * k);
+    let b = Rect::new(at.x - w / 2.0, at.y - h / 2.0, w, h);
+    let r = 4.5 * k;
+    // Its shadow falls down. In the hand it is higher above the glass.
+    for (by, a) in [(3.0, 0.07), (2.0, 0.10), (1.0, 0.15), (0.0, 0.22)] {
+        let by = by + 1.2 * held;
+        c.rounded(Rect::new(b.x - by, b.y - by + 1.5 + 1.2 * held, b.w + by * 2.0, b.h + by * 2.0), r + by, shade(a * size));
+    }
+    c.rect_gradient(b, r, &down(&[(0.0, mix(0x96989c, 0x6e7176, awake)), (1.0, mix(0x7d8085, 0x3a3d42, awake))]));
+    let f = inset(b, 1.0);
+    let lit = 0.5 * near;
+    c.rect_gradient(f, r - 1.0, &down(&[(0.0, rgb(0xffffff)), (0.12, mix(0xf2f3f5, 0xffffff, lit)), (0.5, mix(0xdcdee1, 0xf0f1f3, lit)), (0.52, mix(0xc9ccd0, 0xdfe1e4, lit)), (1.0, mix(0xe6e8ea, 0xf6f7f8, lit))]));
+    // The ridges: a dark cut and a line of light beside it.
+    let dark = lerp(0.34, 0.62, near.max(held));
+    for i in [-1.0, 0.0, 1.0] {
+        let x = at.x + i * 3.0 * k - 0.5;
+        c.rect(Rect::new(x, at.y - 3.0 * k, 1.0, 6.0 * k), shade(dark * size));
+        c.rect(Rect::new(x + 1.0, at.y - 3.0 * k, 1.0, 6.0 * k), light(0.9 * size));
+    }
+}
+
 impl App {
     /// How a control looks now. It answers a press at once.
     fn look(&mut self, id: impl std::hash::Hash + Copy, is_down: bool, is_over: bool, on: bool) -> Look {
         let push = self.motions.touch(("push", id), is_down);
         let set = self.motions.to(("set", id), if on { 1.0 } else { 0.0 }, 30.0);
-        Look { down: push.max(set).max(0.0), lit: self.motions.touch(("lit", id), is_over && !is_down), awake: self.awake }
+        Look { down: push.max(set).max(0.0), lit: self.motions.touch(("lit", id), is_over && !is_down), awake: self.awake, able: 1.0 }
     }
 
     fn key(&mut self, id: Key, name: &str, w: f32, corners: [f32; 4], on: bool) -> Node {
-        let l = self.look(id, self.pushed == Some(id) && self.over == Some(id), self.over == Some(id), on);
+        let can = self.can(id);
+        let l = self.look(id, can && self.pushed == Some(id) && self.over == Some(id), can && self.over == Some(id), on);
+        let l = Look { able: self.motions.to(("able", id), if can { 1.0 } else { 0.0 }, 20.0).clamp(0.0, 1.0), ..l };
         let glyph = match id {
             Key::Add => Glyph::Plus,
             Key::Library => Glyph::Books,
+            Key::Farther | Key::Whole | Key::Nearer => Glyph::Lens(id),
             Key::One => Glyph::One,
             Key::Two => Glyph::Two,
             Key::Panels => Glyph::Panels,
@@ -351,10 +403,11 @@ impl App {
         let (gone, come) = (smoothstep(0.55, 0.0, at), smoothstep(0.45, 1.0, at));
         let group = |n: Node, a: f32, dx: f32| n.opacity(a).offset(dx * (1.0 - a), 0.0).when(a < 0.6, |n| n.passthrough());
         let round = [5.0; 4];
+        let (start, end) = ([5.0, 0.0, 0.0, 5.0], [0.0, 5.0, 5.0, 0.0]);
         let mut all = stack().absolute().left(0).right(0).top(0).h(TOOLBAR).when(plate > 0.0, |n| n.top(plate));
         let y = (TOOLBAR - KEY) / 2.0;
         if gone > 0.0 {
-            let add = self.key(Key::Add, "Add Comics", 36.0, round, false);
+            let add = self.key(Key::Add, "Add Comics", 40.0, round, false);
             all = all.child(group(add, gone, -10.0).absolute().left(left).top(y));
             all = all.child(group(self.search(), gone, 10.0).absolute().right(18).top(y));
         }
@@ -363,15 +416,24 @@ impl App {
             all = all.child(group(back, come, -10.0).absolute().left(left).top(y));
             let (one, panels) = (self.reader.single, self.reader.view.on);
             let ways = row()
-                .child(self.key(Key::One, "Single Page", 36.0, [5.0, 0.0, 0.0, 5.0], one && !panels))
+                .child(self.key(Key::One, "Single Page", 36.0, start, one && !panels))
                 .child(self.key(Key::Two, "Two Pages", 40.0, [0.0; 4], !one && !panels).ml(-1))
-                .child(self.key(Key::Panels, "Panel by Panel", 36.0, [0.0, 5.0, 5.0, 0.0], panels).ml(-1));
+                .child(self.key(Key::Panels, "Panel by Panel", 36.0, end, panels).ml(-1));
             let marked = self.reader.has_mark();
             let mark = self.key(Key::Mark, "Bookmark", 36.0, round, marked);
             all = all.child(group(row().gap(12).child(ways).child(mark), come, 10.0).absolute().right(18).top(y));
         }
-        let lcd = (wide * 0.38).clamp(250.0, 470.0).min(wide - 2.0 * (left + 60.0)).round();
-        all = all.child(self.lcd(lcd).absolute().left(((wide - lcd) / 2.0).round()).top((TOOLBAR - LCD) / 2.0 - 1.0));
+        // The zoom is for the covers and for the pages, so its keys stay.
+        let zoom = row()
+            .child(self.key(Key::Farther, "Zoom Out", 34.0, start, false))
+            .child(self.key(Key::Whole, "Actual Size", 34.0, [0.0; 4], false).ml(-1))
+            .child(self.key(Key::Nearer, "Zoom In", 34.0, end, false).ml(-1));
+        let zoom_at = left + 52.0;
+        all = all.child(zoom.absolute().left(zoom_at).top(y));
+        // The display lies in the middle, or where the keys leave room for it.
+        let (from, to) = (zoom_at + 100.0 + 18.0, wide - lerp(238.0, 194.0, smoothstep(0.0, 1.0, at)));
+        let w = (wide * 0.38).clamp(250.0, 470.0).min(to - from).round();
+        all = all.child(self.lcd(w).absolute().left(((wide - w) / 2.0).max(from).round()).top((TOOLBAR - LCD) / 2.0 - 1.0));
         stack()
             .absolute()
             .left(0)
@@ -452,18 +514,6 @@ impl App {
         let show = self.display();
         let track = self.motions.to("track", if show.track.is_some() { 1.0 } else { 0.0 }, 18.0);
         let map = self.motions.to("map", if show.panels { 1.0 } else { 0.0 }, 18.0);
-        if let Some(t) = show.track {
-            self.last_track = t;
-        }
-        // The mark of the track follows a hand at once, and it glides to a page.
-        let hand = self.scrub.is_some();
-        let want = self.last_track;
-        let part = if hand {
-            self.motions.to("part", want, 400.0)
-        } else {
-            self.motions.to("part", want, 15.0)
-        };
-        let here = self.motions.touch("handle", hand);
         let awake = self.awake;
         let glass = canvas(move |c, b| {
             let b = Rect::new(b.x, b.y, b.w, b.h - 1.0);
@@ -484,57 +534,107 @@ impl App {
         let moves = self.ticker.say(&show.title, self.dt, self.still);
         self.moves |= moves;
         // Beside a track the title goes up.
-        let title = self.ticker.nodes(12.0).absolute().left(14.0 + 24.0 * map).right(14.0 + 24.0 * map).top(lerp(13.5, 5.5, track));
+        let title = self.ticker.nodes(12.0).absolute().left(14.0 + 24.0 * map).right(14.0 + 24.0 * map).top(lerp(13.5, 4.0, track));
         let numbers = |s: String| label(s, 10.0).color(rgb(LCD_INK)).font(Font::family(FONT).tabular());
-        let marks = show.marks;
         let live = show.live;
-        let bar = canvas(move |c, b| {
-            let ink = rgb(LCD_INK);
+        let bar = self.track(&show, track).key("track").grow().h(GROOVE);
+        let bottom = row()
+            .absolute()
+            .left(6)
+            .right(6.0 + 28.0 * map)
+            .bottom(1)
+            .h(GROOVE)
+            .items_center()
+            .opacity(track)
+            .offset(0.0, 5.0 * (1.0 - track))
+            .when(track < 0.5 || !live, |n| n.passthrough())
+            .child(row().w(44).shrink(0.0).justify_end().child(numbers(show.ends[0].clone())))
+            .child(bar)
+            .child(row().w(44).shrink(0.0).child(numbers(show.ends[1].clone())));
+        let page = self.page_map(map);
+        stack().key("lcd").w(w).h(LCD + 1.0).opaque().child(glass.absolute().inset(0)).child(title).child((track > 0.0).then_some(bottom)).child(page)
+    }
+
+    /// The groove with the handle that a hand can move, or only how far a comic has been read.
+    fn track(&mut self, show: &Display, there: f32) -> Node {
+        let hand = self.scrub.is_some();
+        if let Some(goal) = show.track {
+            if hand {
+                // It is in the hand. When the hand took it from farther away, it still comes there.
+                self.moves |= self.slide.go(0.0, 34.0, 0.0005, self.dt);
+                self.handle = Pull::rest((goal + self.slide.at).clamp(0.0, 1.0));
+            } else if self.still || there <= 0.02 {
+                self.handle = Pull::rest(goal);
+            } else {
+                self.moves |= self.handle.go(goal, 19.0, 0.0005, self.dt);
+            }
+        }
+        let live = show.live;
+        let over = live && self.over_track.is_some();
+        // The groove opens a little for the pointer, and the handle comes up into the hand.
+        let near = self.motions.touch("track near", over || hand).clamp(0.0, 1.0);
+        let held = self.motions.to("track held", if hand { 1.0 } else { 0.0 }, if hand { 45.0 } else { 20.0 });
+        let grip = self.motions.to("track live", if live { 1.0 } else { 0.0 }, 22.0).clamp(0.0, 1.0);
+        let still = self.handle.v == 0.0 && !hand;
+        let (part, awake, back) = (self.handle.at, self.awake, show.back);
+        // A line where a click goes to.
+        let line = self.over_track.filter(|_| !hand && live).map(|t| t.0);
+        let marks = show.marks.clone();
+        canvas(move |c, b| {
             let y = (b.y + b.h / 2.0).round();
-            let g = Rect::new(b.x + 5.0, y - 3.0, b.w - 10.0, 6.0);
-            c.rounded(Rect::new(g.x, g.y + 1.0, g.w, g.h), 3.0, light(0.7));
-            c.rounded(g, 3.0, ink.alpha(0.62));
-            c.rounded(inset(g, 1.0), 2.0, rgb(0xd9dec3));
-            let x = g.x + g.w * part;
-            if part > 0.0 {
-                c.rect_gradient(Rect::new(g.x + 1.0, g.y + 1.0, (x - g.x - 1.0).max(0.0), 4.0), 2.0, &down(&[(0.0, ink.alpha(0.50)), (1.0, ink.alpha(0.34))]));
+            let g = Rect::new(b.x + END, y - 3.0 - near, b.w - END * 2.0, 6.0 + 2.0 * near);
+            let r = g.h / 2.0;
+            let at = |part: f32| g.x + g.w * part;
+            // The groove is cut into the glass: dark at its upper side, with light below it.
+            c.rounded(Rect::new(g.x - r, g.y + 1.0, g.w + r * 2.0, g.h), r, light(0.85));
+            let all = Rect::new(g.x - r, g.y, g.w + r * 2.0, g.h);
+            c.rect_gradient(all, r, &down(&[(0.0, rgb(0x4a4e3e)), (1.0, rgb(0x868b74))]));
+            let bed = inset(all, 1.0);
+            c.rect_gradient(bed, r - 1.0, &down(&[(0.0, rgb(0x9aa086)), (0.45, rgb(0xbfc5a9)), (1.0, rgb(0xcdd3b8))]));
+            // The pages that have been read.
+            let x = if still { at(part).round() } else { at(part) };
+            let read = if back { Rect::new(x, bed.y, bed.x + bed.w - x, bed.h) } else { Rect::new(bed.x, bed.y, x - bed.x, bed.h) };
+            if read.w > r {
+                c.rect_gradient(read, r - 1.0, &down(&[(0.0, rgb(0x474c3b)), (0.5, rgb(0x646a54)), (1.0, rgb(0x787e66))]));
+            }
+            if let Some(t) = line {
+                c.rect(Rect::new(at(t).round() - 0.5, bed.y, 1.0, bed.h), rgb(LCD_INK).alpha(0.75 * near));
             }
             for m in &marks {
-                c.rect(Rect::new((g.x + g.w * m).round() - 1.0, g.y - 1.0, 2.0, 8.0), rgb(0xb0201c));
+                // A small ribbon that hangs over the groove.
+                let (x, y) = (at(*m).round() - 2.0, g.y - 3.0);
+                c.polygon(&[pt(x, y), pt(x + 5.0, y), pt(x + 5.0, y + 9.0), pt(x + 2.5, y + 6.5), pt(x, y + 9.0)], rgb(0xb0201c));
             }
-            let r = (if live { 5.0 } else { 4.0 }) + here;
-            let diamond = |r: f32| [pt(x, y - r), pt(x + r, y), pt(x, y + r), pt(x - r, y)];
-            c.polygon(&diamond(r + 1.0), rgb(0xeef1df));
-            c.polygon(&diamond(r), ink);
+            if grip > 0.0 {
+                paint_handle(c, pt(x, y), grip, near, held, awake);
+            }
         })
-        .key("track")
-        .grow()
-        .h(16)
+        .cursor(if hand {
+            Cursor::Grabbing
+        } else if live {
+            Cursor::Grab
+        } else {
+            Cursor::Arrow
+        })
         .ax(Role::Slider)
         .label("Page")
         .ax_value(self.reader.numbers())
         .on_adjust(|this: &mut App, e, cx| this.turn(e.value > 0.0, cx))
+        .on_move(|this: &mut App, e, cx| {
+            if let Some(b) = cx.anchor("track") {
+                this.over_track = Some((((e.pos.x - END) / (b.w - END * 2.0).max(1.0)).clamp(0.0, 1.0), e.window_pos.x));
+            }
+        })
+        .on_hover(|this: &mut App, e, _| {
+            if e.value < 0.5 {
+                this.over_track = None;
+            }
+        })
         .on_drag(|this: &mut App, e, cx| {
             if let Some(b) = cx.anchor("track") {
-                this.scrubs((e.pos.x - 5.0) / (b.w - 10.0).max(1.0), b.x + 5.0, b.w - 10.0, e.phase == Phase::Ended, cx);
+                this.scrubs(e.pos.x - END, b.x + END, (b.w - END * 2.0).max(1.0), e.phase, cx);
             }
-        });
-        let bottom = row()
-            .absolute()
-            .left(8)
-            .right(8.0 + 26.0 * map)
-            .bottom(6)
-            .h(16)
-            .items_center()
-            .gap(4)
-            .opacity(track)
-            .offset(0.0, 5.0 * (1.0 - track))
-            .when(track < 0.5 || !live, |n| n.passthrough())
-            .child(row().w(46).shrink(0.0).justify_end().child(numbers(show.ends[0].clone())))
-            .child(bar)
-            .child(row().w(46).shrink(0.0).child(numbers(show.ends[1].clone())));
-        let page = self.page_map(map);
-        stack().key("lcd").w(w).h(LCD + 1.0).opaque().child(glass.absolute().inset(0)).child(title).child((track > 0.0).then_some(bottom)).child(page)
+        })
     }
 
     /// A small picture of the page and its panels, with the present one filled.
@@ -627,6 +727,7 @@ pub struct Display {
     pub ends: [String; 2],
     /// Whether the picture of the page and its panels shows.
     pub panels: bool,
-    /// Whether a hand can move the mark.
+    /// Whether a hand can move the handle, and whether the track goes from right to left.
     pub live: bool,
+    pub back: bool,
 }

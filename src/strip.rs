@@ -22,6 +22,8 @@ const STAYS: f32 = 0.30;
 /// How far beside the strip the pictures are made, in widths of the strip, and how many stay.
 const AHEAD: f32 = 1.5;
 const KEEP: usize = 300;
+/// How many pages around the present one get their small picture before somebody wants to see it.
+const EARLY: usize = 110;
 
 /// The pages that show together, as one thing in the strip.
 #[derive(Clone, Debug, PartialEq)]
@@ -170,6 +172,9 @@ impl Strip {
             self.last = scrub;
         }
         go(&mut self.bubble, if scrub.is_some() { 1.0 } else { 0.0 }, if scrub.is_some() { 24.0 } else { 18.0 });
+        if r.known {
+            self.fill(r);
+        }
         let shows = r.foot.at > 0.0 || r.foot.goal > 0.0;
         if !shows && self.bubble.at == 0.0 {
             return moves;
@@ -226,9 +231,15 @@ impl Strip {
                 }
             }
         }
+        // The other ones come while nothing else is to do, so a hand on the track always sees pages.
+        if r.known && r.fly.at >= 1.0 && r.book.leaves.is_empty() && r.is_quiet() {
+            let here = r.page();
+            all.extend((here.saturating_sub(EARLY)..(here + EARLY).min(r.count)).map(|p| (100_000 + here.abs_diff(p) as i64, p)));
+        }
         all.retain(|(_, p)| !self.thumbs.contains_key(p) && !self.asked.contains(p));
         all.sort();
-        all.dedup_by_key(|a| a.1);
+        let mut seen = HashSet::new();
+        all.retain(|a| seen.insert(a.1));
         let room = most - self.asked.len();
         let out: Vec<usize> = all.into_iter().take(room).map(|a| a.1).collect();
         self.asked.extend(&out);

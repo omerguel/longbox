@@ -191,6 +191,48 @@ fn main() {
             t.rest();
             assert_eq!(t.at(), (6, 5));
 
+            // The hand keeps the place where it took the handle, and the pointer shows a page before a click.
+            let w = track.w - 28.0;
+            let x = |t: &mut Hand| track.x + 14.0 + w * t.app().handle.at;
+            let from = x(&mut t);
+            t.d.mouse_down(pt(from - 5.0, track.y + 12.0));
+            t.d.perf(3, Drive::Render);
+            assert!((x(&mut t) - from).abs() < 0.01);
+            t.d.mouse_move(pt(from - 5.0 - w * 0.5, track.y + 40.0));
+            t.d.perf(3, Drive::Render);
+            assert!((x(&mut t) - (from - w * 0.5)).abs() < 0.5);
+            t.d.mouse_up(pt(from - 5.0 - w * 0.5, track.y + 40.0));
+            t.rest();
+            assert_eq!(t.at(), (3, 5));
+            assert!((x(&mut t) - (from - w * 0.5)).abs() < 0.5, "the handle stays where the hand lets it go");
+            t.d.move_to(track.x + 14.0, track.y + 12.0);
+            t.rest();
+            assert_eq!(t.app().display().ends[0], "1");
+            t.d.move_to(550.0, 300.0);
+            t.rest();
+            assert_eq!(t.app().display().ends[0], "4");
+
+            // The zoom, with the keys of all keyboards and with the toolbar.
+            for (more, less) in [("cmd-+", "cmd--"), ("cmd-=", "cmd-0")] {
+                t.key(more);
+                assert!(t.app().reader.lens.at > 1.2, "{more}");
+                t.key(less);
+                assert!(t.app().reader.lens.is_whole(), "{less}");
+            }
+            let key = |t: &mut Hand, k: &str| {
+                let b = t.d.anchor(k).unwrap();
+                t.d.click(b.x + b.w / 2.0, b.y + b.h / 2.0);
+                t.rest();
+            };
+            key(&mut t, "key-Nearer");
+            key(&mut t, "key-Nearer");
+            let near = t.app().reader.lens.at;
+            key(&mut t, "key-Farther");
+            assert!(t.app().reader.lens.at < near && t.app().reader.lens.at > 1.0);
+            key(&mut t, "key-Whole");
+            assert!(t.app().reader.lens.is_whole() && !t.app().can(longbox::chrome::Key::Whole));
+            t.key("end");
+
             // The comic after this one comes after the last page.
             t.key("home");
             t.key("right");

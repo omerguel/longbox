@@ -5,7 +5,7 @@ use crate::archive::Archive;
 use crate::chrome::{self, Display, Key, TOOLBAR, Ticker};
 use crate::covers::{self, Cover};
 use crate::hands::{self, Hands};
-use crate::motion::{Clock, Glide, Motions, smoothstep};
+use crate::motion::{Clock, Glide, Motions, Spring, smoothstep};
 use crate::objc::{Id, NIL, class, pool, send};
 use crate::panels::panels;
 use crate::picture::{self, Picture};
@@ -74,8 +74,19 @@ pub struct App {
     pub brushed: Option<Pixels>,
     pub awake: f32,
     pub ticker: Ticker,
-    pub last_track: f32,
+    /// The handle on the track of the display, and how far it still is from a hand that took it.
+    pub handle: Spring,
+    pub slide: Spring,
+    /// How far the hand is from the middle of the handle, in points, and what it does with it.
+    grip: f32,
     pub scrub: Option<Scrub>,
+    /// How long the hand points at the same page.
+    points: f32,
+    /// Where the pointer is on the track: from 0 to 1, and in the window. How long it is there, and the
+    /// page that it points at.
+    pub over_track: Option<(f32, f32)>,
+    rests: f32,
+    peek: Option<Scrub>,
     pub over: Option<Key>,
     pub pushed: Option<Key>,
     pub acted: f64,
@@ -142,8 +153,14 @@ impl App {
             brushed: None,
             awake: 1.0,
             ticker: Ticker::default(),
-            last_track: 0.0,
+            handle: Spring::default(),
+            slide: Spring::default(),
+            grip: 0.0,
             scrub: None,
+            points: 0.0,
+            over_track: None,
+            rests: 0.0,
+            peek: None,
             over: None,
             pushed: None,
             acted: 0.0,
@@ -393,7 +410,7 @@ impl App {
         let home = self.shelves.home(&path).unwrap_or_else(|| self.beside(false));
         self.reader.close(Some(home));
         self.shelves.pointer = None;
-        self.scrub = None;
+        (self.scrub, self.over_track) = (None, None);
         self.wants_bar = false;
         self.fit_menus(cx);
         cx.blur();
@@ -539,15 +556,50 @@ impl App {
     }
 
     fn near(&mut self, on: bool, cx: &mut Cx) {
-        if self.reader.is_open() { self.hand(Hands::Near(on), cx) } else { self.shelves.grow(if on { 1.15 } else { 1.0 / 1.15 }) }
+        if !self.reader.is_open() {
+            self.shelves.grow(if on { 1.15 } else { 1.0 / 1.15 });
+        } else if self.reader.view.on && !on {
+            // Farther away than a panel is its page.
+            self.reader.leave_panels();
+            self.keep_ways(cx);
+        } else {
+            self.hand(Hands::Near(on), cx);
+        }
     }
 
     fn whole(&mut self, cx: &mut Cx) {
-        if self.reader.is_open() { self.hand(Hands::Whole, cx) } else { self.shelves.want = store::HIGH }
+        if !self.reader.is_open() {
+            self.shelves.want = store::HIGH;
+        } else if self.reader.leave_panels() {
+            self.keep_ways(cx);
+        } else {
+            self.hand(Hands::Whole, cx);
+        }
+    }
+
+    /// Whether a key of the toolbar can do something now.
+    pub fn can(&self, key: Key) -> bool {
+        let (less, more) = if self.reader.is_open() {
+            self.reader.zoom_room()
+        } else {
+            (self.shelves.want > store::LOW_MOST.0, self.shelves.want < store::LOW_MOST.1)
+        };
+        match key {
+            Key::Farther => less,
+            Key::Nearer => more,
+            Key::Whole => if self.reader.is_open() { less } else { self.shelves.want != store::HIGH },
+            _ => true,
+        }
     }
 
     pub fn act(&mut self, key: Key, cx: &mut Cx) {
+        if !self.can(key) {
+            return;
+        }
         match key {
+            Key::Farther => self.near(false, cx),
+            Key::Whole => self.whole(cx),
+            Key::Nearer => self.near(true, cx),
             Key::Add => self.pick(cx),
             Key::Library => self.close(cx),
             Key::One => self.set_single(true, cx),
@@ -557,22 +609,76 @@ impl App {
         }
     }
 
-    /// A hand moves along the track of the display: `part` is its place there, and the track goes from
-    /// `x` for `w` points in the window.
-    pub fn scrubs(&mut self, part: f32, x: f32, w: f32, ends: bool, cx: &mut Cx) {
+    /// The place of a page on the track, from 0 to 1. Pages that show together have the same one, so the
+    /// handle stays where a hand lets it go. From right to left, the track starts at its right side.
+    fn place_on_track(&self, page: usize) -> f32 {
+        let n = self.reader.book.spreads;
+        let on = if n < 2 { 0.0 } else { self.reader.spread_of(page) as f32 / (n - 1) as f32 };
+        if self.reader.backwards { 1.0 - on } else { on }
+    }
+
+    /// The first page at a place of the track.
+    fn page_on_track(&self, part: f32) -> usize {
+        let on = if self.reader.backwards { 1.0 - part } else { part };
+        let spread = (on * self.reader.book.spreads.saturating_sub(1) as f32).round() as usize;
+        self.reader.pages_of(spread).into_iter().min().unwrap_or(0)
+    }
+
+    /// A hand moves the handle of the display. `x` is its place on the track, that starts at `from` in the
+    /// window and is `w` points long.
+    pub fn scrubs(&mut self, x: f32, from: f32, w: f32, phase: Phase, cx: &mut Cx) {
         if !self.reader.is_open() || self.reader.count < 2 {
             return;
         }
-        let part = part.clamp(0.0, 1.0);
-        // From right to left, the track starts at its right side.
-        let on = if self.reader.backwards { 1.0 - part } else { part };
-        let page = (on * (self.reader.count - 1) as f32).round() as usize;
-        if ends {
-            self.scrub = None;
-            self.go(page, cx);
-        } else {
-            self.scrub = Some(Scrub { part, x: x + w * part, page });
+        if phase == Phase::Began {
+            // On the handle, the hand keeps the place where it took it. Beside it, the handle comes to the
+            // hand.
+            let off = self.handle.at * w - x;
+            let on = off.abs() < 12.0;
+            self.grip = if on { off } else { 0.0 };
+            self.slide = Spring::rest(if on { 0.0 } else { off / w });
+            self.points = 0.0;
         }
+        let part = ((x + self.grip) / w).clamp(0.0, 1.0);
+        let page = self.page_on_track(part);
+        match phase {
+            Phase::Ended | Phase::Cancelled => {
+                if self.scrub.take().is_some() && phase == Phase::Ended {
+                    self.go(page, cx);
+                }
+                // The book turns now, so the pointer does not point at a page for a moment.
+                self.rests = -0.6;
+            }
+            _ => {
+                let last = self.scrub.replace(Scrub { part, x: from + w * part, page }).map(|s| self.reader.spread_of(s.page));
+                if last.is_some_and(|s| s != self.reader.spread_of(page)) {
+                    self.points = 0.0;
+                    // A finger feels the pages go by, when they are not too close together.
+                    if w / self.reader.book.spreads as f32 > 3.0 && !cx.is_headless() {
+                        tick();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Looks which page a hand or the pointer points at on the track. True while it waits.
+    fn point(&mut self, dt: f32) -> bool {
+        // A page under a hand that rests can come soon, so the reader gets it now.
+        self.points += dt;
+        self.reader.hint = self.scrub.filter(|_| self.points > 0.06).map(|s| s.page);
+        let over = self.over_track.filter(|_| self.scrub.is_none() && self.reader.is_open() && self.reader.count > 1);
+        let Some((part, x)) = over else {
+            (self.peek, self.rests) = (None, 0.0);
+            return self.scrub.is_some() && self.points < 0.1;
+        };
+        self.rests += dt;
+        let r = &self.reader;
+        let page = self.page_on_track(part);
+        let here = if r.has_start() { r.spread_of(r.start) } else { r.book.spread() };
+        // The pages that show already need no small picture.
+        self.peek = (self.rests > 0.12 && r.spread_of(page) != here).then_some(Scrub { part, x, page });
+        self.rests <= 0.12
     }
 
     /// What the display in the toolbar shows.
@@ -580,25 +686,22 @@ impl App {
         let r = &self.reader;
         if r.is_open() {
             let n = r.count;
-            let part = |p: usize| {
-                let k = if n < 2 { 0.0 } else { p as f32 / (n - 1) as f32 };
-                if r.backwards { 1.0 - k } else { k }
-            };
             // The page that a hand points at, or the one that the book goes to, or the one that shows.
-            let goes = self.scrub.map(|s| s.page).or(r.has_start().then_some(r.start));
+            let goes = self.scrub.or(self.peek).map(|s| s.page).or(r.has_start().then_some(r.start));
             let here = match (goes, self.strip.hot(r)) {
                 (Some(p), _) if n > 0 => r.label_of(&r.pages_of(r.spread_of(p))),
                 (_, Some(pages)) => r.label_of(pages),
                 _ => r.numbers(),
             };
-            let at = if r.has_start() { r.start } else if r.at_end() { n.saturating_sub(1) } else { r.page() };
+            let at = if r.has_start() { r.start } else { r.page() };
             return Display {
                 title: self.title_of(&r.path),
-                track: Some(self.scrub.map_or(part(at), |s| s.part)),
-                marks: r.marks.iter().map(|&m| part(m)).collect(),
+                track: Some(self.scrub.map_or(self.place_on_track(at), |s| s.part)),
+                marks: r.marks.iter().map(|&m| self.place_on_track(m)).collect(),
                 ends: ends(here, n, r.backwards),
                 panels: r.view.on && !r.panels_here().is_empty(),
                 live: true,
+                back: r.backwards,
             };
         }
         let chosen = self.shelves.keys.and_then(|n| self.shelves.order().get(n));
@@ -609,6 +712,7 @@ impl App {
                 title: self.title_of(path),
                 track: record.map(|r| if r.back { 1.0 - r.part } else { r.part }),
                 ends: ends(record.map_or(String::new(), |r| (r.page + 1).to_string()), pages, record.is_some_and(|r| r.back)),
+                back: record.is_some_and(|r| r.back),
                 ..Display::default()
             };
         }
@@ -754,6 +858,7 @@ impl App {
         if self.reader.show == Stand::Off && self.archive.is_some() {
             self.stop_archive();
         }
+        moves |= self.point(dt);
         let r = &mut self.reader;
         // The strip does not come while the book flies.
         let strip = r.is_open() && r.show == Stand::On && (r.fly.at >= 1.0 || r.follows) && r.lens.is_whole() && (self.strip.is_wanted() || self.store.strip);
@@ -767,7 +872,7 @@ impl App {
             r.make_room(strip);
         }
         if r.show != Stand::Off {
-            moves |= self.strip.step(dt, r, self.scrub);
+            moves |= self.strip.step(dt, r, self.scrub.or(self.peek));
         }
         moves |= !self.parting.is_empty() || !self.landing.is_empty();
         self.parting.retain_mut(|(_, way)| {
@@ -1226,6 +1331,9 @@ impl View for App {
             .on_key("space", |this: &mut App, _, cx| if this.reader.is_open() { this.turn(true, cx) } else { this.enter(cx) })
             .on_key("shift-space", |this: &mut App, _, cx| this.turn(false, cx))
             .on_key("enter", |this: &mut App, _, cx| this.enter(cx))
+            // On some keyboards the plus needs the shift key, and people press only the key with it.
+            .on_key("cmd-=", |this: &mut App, _, cx| this.near(true, cx))
+            .on_key("shift-cmd-+", |this: &mut App, _, cx| this.near(true, cx))
             .on_key("escape", |this: &mut App, e, cx| {
                 // A long press is one press: it does not close the book too.
                 if this.reader.is_open() && !e.repeat {
@@ -1330,7 +1438,7 @@ fn menus(app: &Entity<App>, _cx: &mut Cx) -> Vec<Menu> {
             .checked(app, |a: &App| a.reader.is_open() && a.reader.backwards)
             .enabled(app, reading)
             .separator()
-            .item("Zoom In", "cmd-=", app, |this: &mut App, _, cx| this.near(true, cx))
+            .item("Zoom In", "cmd-+", app, |this: &mut App, _, cx| this.near(true, cx))
             .item("Zoom Out", "cmd--", app, |this: &mut App, _, cx| this.near(false, cx))
             .item("Actual Size", "cmd-0", app, |this: &mut App, _, cx| this.whole(cx))
             .separator()
@@ -1370,7 +1478,7 @@ pub fn setup(cx: &mut Cx) -> Entity<App> {
     };
     let app = cx.new(App::new(store::dir(), press));
     cx.menus_from(&app, menus);
-    let mut window = Window::new("Longbox").min_size(720.0, 480.0).transparent_titlebar().traffic_lights(18.0, (TOOLBAR - 14.0) / 2.0);
+    let mut window = Window::new("Longbox").min_size(800.0, 480.0).transparent_titlebar().traffic_lights(18.0, (TOOLBAR - 14.0) / 2.0);
     if cx.is_headless() {
         // A test lays the pictures of the card below this window.
         window = window.transparent();
@@ -1443,6 +1551,15 @@ fn scale_at([x, y, w, _]: [f32; 4]) -> Option<f32> {
         })?;
         Some(send::<f64, _>(on, sel!("backingScaleFactor"), ()) as f32)
     })
+}
+
+/// A light tap of the trackpad under the finger.
+fn tick() {
+    pool(|| unsafe {
+        let hand: Id = send(class(c"NSHapticFeedbackManager"), sel!("defaultPerformer"), ());
+        // `NSHapticFeedbackPatternAlignment`, now.
+        let _: () = send(hand, sel!("performFeedbackPattern:performanceTime:"), (1isize, 1usize));
+    });
 }
 
 /// System Settings > Accessibility > Motion > Reduce motion.

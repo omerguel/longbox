@@ -201,6 +201,12 @@ impl Reader {
         near.reduce(f32::min).unwrap_or(LEAST).max(LEAST)
     }
 
+    /// Whether the user can go farther away from the page, and nearer to it.
+    pub fn zoom_room(&self) -> (bool, bool) {
+        let near = self.lens.goal;
+        (self.view.on || near > 1.0, !self.view.on && near < self.max_near())
+    }
+
     /// Whether the lens cannot move now.
     fn no_zoom(&self) -> bool {
         self.view.on || self.view.away || self.fly.at < 1.0
