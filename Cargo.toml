@@ -20,4 +20,5 @@ harness = false
 name = "Longbox"
 bundle-id = "local.longbox"
 icon = "bundle/AppIcon.icns"
+assets = "bundle/Assets.car"
 info-plist = "bundle/Info.plist"

@@ -20,6 +20,8 @@
 			<string>Alternate</string>
 		</dict>
 	</array>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>NSRequiresAquaSystemAppearance</key>
 	<true/>
 </dict>

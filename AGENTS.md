@@ -18,6 +18,8 @@ in the running app: `coffee tree` for structure and state, `coffee shot /tmp/x.p
 (look at the image), and `coffee click` / `type` / `key` / `scroll` to drive it.
 `coffee build --release` makes the shippable .app.
 
+The icon is `bundle/AppIcon.icon`, for Icon Composer. After a change, run `bundle/icon.sh`.
+
 iOS: `coffee ios run` builds the same app for a simulator, boots it headlessly, installs and
 launches it, and leaves `coffee tree`, `coffee tap X Y`, `coffee ios shot` and the rest pointed at
 it with no --pid; `coffee ios dev` does that on every save. The app's icon, accent colour and
