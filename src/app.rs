@@ -59,6 +59,8 @@ pub struct App {
     pub motions: Motions,
     pub size: Size,
     scale: f32,
+    /// Whether the window fills the display.
+    pub full: bool,
 
     // The toolbar
     pub brushed: Option<Pixels>,
@@ -121,6 +123,7 @@ impl App {
             motions: Motions::default(),
             size: size(0.0, 0.0),
             scale: 1.0,
+            full: false,
             brushed: None,
             awake: 1.0,
             ticker: Ticker::default(),
@@ -330,6 +333,7 @@ impl App {
         self.reader.close(Some(home));
         self.shelves.pointer = None;
         self.scrub = None;
+        self.wants_bar = false;
         cx.blur();
     }
 
@@ -413,12 +417,12 @@ impl App {
         self.hand(Hands::Turn { on, time }, cx);
     }
 
-    fn go(&mut self, page: usize, cx: &mut Cx) {
+    pub fn go(&mut self, page: usize, cx: &mut Cx) {
         let time = self.time(cx);
         self.hand(Hands::Go { page, time }, cx);
     }
 
-    fn end(&mut self, last: bool, cx: &mut Cx) {
+    pub fn end(&mut self, last: bool, cx: &mut Cx) {
         let time = self.time(cx);
         self.hand(Hands::End { last, time }, cx);
     }
@@ -517,19 +521,20 @@ impl App {
                 let k = if n < 2 { 0.0 } else { p as f32 / (n - 1) as f32 };
                 if r.backwards { 1.0 - k } else { k }
             };
-            let hot = self.strip.hot(r).map(|p| r.label_of(p));
-            let here = match self.scrub {
-                Some(s) => r.label_of(&r.pages_of(r.spread_of(s.page))),
-                None => hot.unwrap_or_else(|| r.numbers()),
+            // The page that a hand points at, or the one that the book goes to, or the one that shows.
+            let goes = self.scrub.map(|s| s.page).or(r.has_start().then_some(r.start));
+            let here = match (goes, self.strip.hot(r)) {
+                (Some(p), _) if n > 0 => r.label_of(&r.pages_of(r.spread_of(p))),
+                (_, Some(pages)) => r.label_of(pages),
+                _ => r.numbers(),
             };
-            let at = if r.at_end() { n.saturating_sub(1) } else { r.page() };
+            let at = if r.has_start() { r.start } else if r.at_end() { n.saturating_sub(1) } else { r.page() };
             return Display {
                 title: self.title_of(&r.path),
                 track: Some(self.scrub.map_or(part(at), |s| s.part)),
                 marks: r.marks.iter().map(|&m| part(m)).collect(),
-                here,
-                count: if n > 0 { n.to_string() } else { String::new() },
-                map: r.panels_here().iter().filter(|_| r.view.on).map(|_| ()).collect(),
+                ends: ends(here, n, r.backwards),
+                panels: r.view.on && !r.panels_here().is_empty(),
                 live: true,
             };
         }
@@ -540,8 +545,7 @@ impl App {
             return Display {
                 title: self.title_of(path),
                 track: record.map(|r| if r.back { 1.0 - r.part } else { r.part }),
-                here: record.map_or(String::new(), |r| (r.page + 1).to_string()),
-                count: if pages > 0 { pages.to_string() } else { String::new() },
+                ends: ends(record.map_or(String::new(), |r| (r.page + 1).to_string()), pages, record.is_some_and(|r| r.back)),
                 ..Display::default()
             };
         }
@@ -730,11 +734,18 @@ impl App {
         self.press.as_mut()?.shot(&frame)
     }
 
+    pub fn cost(&mut self, f: &Frame) -> f64 {
+        self.press.as_mut().map_or(0.0, |p| p.cost(f, 60))
+    }
+
     /// Reads the size and the state of the window.
     fn measure(&mut self, cx: &mut Cx) {
         let (size, scale) = (cx.window_size(), cx.scale_factor());
-        // In full screen, the toolbar lies over an open book and comes with the pointer.
-        let top = if cx.is_full_screen() && self.reader.is_open() { 0.0 } else { TOOLBAR };
+        // In full screen, the toolbar lies over the book and comes with the pointer.
+        if self.clock.fixed.is_none() {
+            self.full = cx.is_full_screen();
+        }
+        let top = if self.full && self.reader.show == Stand::On { 0.0 } else { TOOLBAR };
         if self.brushed.is_none() || self.scale != scale {
             self.brushed = Some(chrome::brushed(scale));
         }
@@ -747,7 +758,7 @@ impl App {
         }
         self.shelves.resize(size.w, size.h, TOOLBAR, scale);
         (self.size, self.scale) = (size, scale);
-        if !cx.is_headless() && !cx.is_full_screen() {
+        if !cx.is_headless() && !self.full {
             let f = cx.window_frame(cx.this_window());
             let f = [f.x, f.y, f.w, f.h];
             if self.store.window != Some(f) && f[2] > 0.0 {
@@ -927,10 +938,10 @@ impl App {
             } else {
                 Cursor::Arrow
             })
-            .on_move(|this: &mut App, e, cx| {
+            .on_move(|this: &mut App, e, _| {
                 let (x, y) = (e.window_pos.x, e.window_pos.y);
                 this.strip.point(Some((x, y)), &this.reader);
-                this.wants_bar = cx.is_full_screen() && y < 4.0;
+                this.wants_bar = this.full && y < 4.0;
             })
             .on_hover(|this: &mut App, e, _| {
                 if e.value < 0.5 {
@@ -999,6 +1010,12 @@ impl App {
     }
 }
 
+/// The words at the two ends of the track. From right to left, a comic starts at the right end.
+fn ends(here: String, count: usize, back: bool) -> [String; 2] {
+    let count = if count > 0 { count.to_string() } else { String::new() };
+    if back { [count, here] } else { [here, count] }
+}
+
 fn phase_of(p: Phase) -> hands::Phase {
     match p {
         Phase::Began => hands::Phase::Start,
@@ -1063,7 +1080,7 @@ impl View for App {
         let open = self.reader.is_open();
         let body = if open { self.table() } else { self.library(cx) };
         let invitation = if open { None } else { self.invitation() };
-        let bar = self.toolbar(if self.reader.follows { 1.0 } else { self.reader.cover_up() * if open || self.reader.show == Stand::On { 1.0 } else { 0.0 } }, cx);
+        let bar = self.toolbar(if self.reader.follows { 1.0 } else { self.reader.cover_up() * if open || self.reader.show == Stand::On { 1.0 } else { 0.0 } });
 
         self.load_covers(cx);
         self.load_pages(cx);

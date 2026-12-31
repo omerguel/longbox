@@ -386,6 +386,7 @@ fragment float4 veil_f(Out in [[stage_in]], constant Table &t [[buffer(0)]]) {
 struct Plate {
     float4 rect;  // the place and the size
     float4 look;  // the radius of its corners, its opacity, the pixels of a point, the middle of its arrow or a negative number
+    float4 more;  // how much the pages go on at its left and at its right side, 1 for the part above the pages
 };
 
 vertex Out plate_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], constant Plate &t [[buffer(1)]]) {
@@ -408,6 +409,12 @@ fragment float4 plate_f(Out in [[stage_in]], constant Plate &t [[buffer(1)]]) {
         d = min(d, arrow);
     }
     float a = cover_of(d), y = (p.y - lo.y) / t.rect.w;
+    if (t.more.z > 0.5) {
+        // The pages go below its sides.
+        float2 side = float2(p.x - lo.x, hi.x - p.x) / px;
+        float2 dark = t.more.xy * (0.50 * exp(-side / 13.0) + 0.42 * exp(-side / 3.5));
+        return float4(0.0, 0.0, 0.0, (1.0 - (1.0 - dark.x) * (1.0 - dark.y)) * a * t.look.y);
+    }
     float3 c = mix(srgb(float3(0.215, 0.222, 0.236)), srgb(float3(0.098, 0.102, 0.112)), smoothstep(0.0, 1.0, y));
     // Smoked glass: light at the upper edge, and a thin line around it.
     float in_px = -d / px;

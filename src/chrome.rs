@@ -323,16 +323,17 @@ impl App {
     }
 
     /// The toolbar. `at` is how much of the reader is there: 0 is the library.
-    pub fn toolbar(&mut self, at: f32, cx: &mut Cx) -> Node {
-        let full = cx.is_full_screen();
+    pub fn toolbar(&mut self, at: f32) -> Node {
+        let full = self.full;
         // In full screen it comes over an open book with the pointer, below the menu bar.
-        let (reading, extra) = (full && at > 0.5, if full { 30.0 } else { 0.0 });
-        let shows = self.motions.to("bar", if !reading || self.wants_bar { 1.0 } else { 0.0 }, 16.0);
+        let hides = full && self.reader.is_open();
+        let shows = self.motions.to("bar", if !hides || self.wants_bar { 1.0 } else { 0.0 }, 16.0);
+        let plate = if full { self.motions.to("plate", if hides { 30.0 } else { 0.0 }, 16.0) } else { 0.0 };
         if shows <= 0.001 {
             return stack().absolute().w(0).h(0);
         }
-        let plate = if reading { extra } else { 0.0 };
         let high = TOOLBAR + plate;
+        let over = self.reader.top == 0.0;
         let (awake, tex) = (self.awake, self.brushed.clone());
         let metal = canvas(move |c, b| {
             let top = mix(0xeeeff0, 0xdcdee0, awake);
@@ -345,7 +346,7 @@ impl App {
             c.rect(Rect::new(b.x, b.y + b.h - 2.0, b.w, 1.0), light(0.28));
             c.rect(Rect::new(b.x, b.y + b.h - 1.0, b.w, 1.0), mix(0x9a9ca0, 0x494c51, awake));
         });
-        let left = if full { 18.0 } else { 88.0 };
+        let left = if full { 18.0 } else { 96.0 };
         let wide = self.size.w;
         // The two sets of keys lie at the same place. One goes while the other comes.
         let (gone, come) = (smoothstep(0.55, 0.0, at), smoothstep(0.45, 1.0, at));
@@ -371,7 +372,7 @@ impl App {
             all = all.child(group(row().gap(12).child(ways).child(mark), come, 10.0).absolute().right(18).top(y));
         }
         let lcd = (wide * 0.38).clamp(250.0, 470.0).min(wide - 2.0 * (left + 60.0)).round();
-        all = all.child(self.lcd(lcd, cx).absolute().left(((wide - lcd) / 2.0).round()).top((TOOLBAR - LCD) / 2.0 - 1.0));
+        all = all.child(self.lcd(lcd).absolute().left(((wide - lcd) / 2.0).round()).top((TOOLBAR - LCD) / 2.0 - 1.0));
         stack()
             .absolute()
             .left(0)
@@ -383,8 +384,12 @@ impl App {
             .on_hover(|this: &mut App, e, _| this.on_bar = e.value > 0.5)
             .child(metal.absolute().inset(0))
             .child(all)
+            // Its shadow on the pages. Below the usual place of the bar, the card draws it.
+            .when(over, |n| {
+                n.child(canvas(|c, b| c.rect_gradient(b, 0.0, &down(&[(0.0, shade(0.50)), (0.35, shade(0.18)), (1.0, shade(0.0))]))).absolute().left(0).right(0).top(high).h(12).passthrough())
+            })
             .offset(0.0, -(high + 12.0) * (1.0 - shows))
-            .when(reading, |n| n.above_native())
+            .when(full, |n| n.above_native())
     }
 
     fn search(&mut self) -> Node {
@@ -449,10 +454,10 @@ impl App {
     }
 
     /// The display in the middle: what is on the shelf, or where the reader is in the comic.
-    fn lcd(&mut self, w: f32, cx: &mut Cx) -> Node {
+    fn lcd(&mut self, w: f32) -> Node {
         let show = self.display();
         let track = self.motions.to("track", if show.track.is_some() { 1.0 } else { 0.0 }, 18.0);
-        let map = self.motions.to("map", if show.map.is_empty() { 0.0 } else { 1.0 }, 18.0);
+        let map = self.motions.to("map", if show.panels { 1.0 } else { 0.0 }, 18.0);
         if let Some(t) = show.track {
             self.last_track = t;
         }
@@ -513,7 +518,7 @@ impl App {
         .h(16)
         .ax(Role::Slider)
         .label("Page")
-        .ax_value(&show.here)
+        .ax_value(&show.ends.concat())
         .on_adjust(|this: &mut App, e, cx| this.turn(e.value > 0.0, cx))
         .on_drag(|this: &mut App, e, cx| {
             if let Some(b) = cx.anchor("track") {
@@ -531,10 +536,9 @@ impl App {
             .opacity(track)
             .offset(0.0, 5.0 * (1.0 - track))
             .when(track < 0.5 || !live, |n| n.passthrough())
-            .child(row().w(46).shrink(0.0).justify_end().child(numbers(show.here)))
+            .child(row().w(46).shrink(0.0).justify_end().child(numbers(show.ends[0].clone())))
             .child(bar)
-            .child(row().w(46).shrink(0.0).child(numbers(show.count)));
-        let _ = cx;
+            .child(row().w(46).shrink(0.0).child(numbers(show.ends[1].clone())));
         let page = self.page_map(map);
         stack().key("lcd").w(w).h(LCD + 1.0).opaque().child(glass.absolute().inset(0)).child(title).child((track > 0.0).then_some(bottom)).child(page)
     }
@@ -622,10 +626,10 @@ pub struct Display {
     /// How far the comic has been read, from 0 to 1.
     pub track: Option<f32>,
     pub marks: Vec<f32>,
-    pub here: String,
-    pub count: String,
-    /// Whether the panels of the page are known.
-    pub map: Vec<()>,
+    /// The words at the two ends of the track: the present pages, and how many there are.
+    pub ends: [String; 2],
+    /// Whether the picture of the page and its panels shows.
+    pub panels: bool,
     /// Whether a hand can move the mark.
     pub live: bool,
 }

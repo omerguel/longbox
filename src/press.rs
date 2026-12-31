@@ -377,6 +377,8 @@ pub struct Plate {
     pub opacity: f32,
     /// The middle of the arrow at its upper side, or a negative number.
     pub arrow: f32,
+    /// How much the pages go on at its left and at its right side.
+    pub more: [f32; 2],
     pub cards: Vec<Card>,
     pub marks: Vec<Mark>,
 }
@@ -828,7 +830,7 @@ impl Press {
                 continue;
             }
             let mut d = p.at.to_vec();
-            d.extend([p.radius, p.opacity, f.scale, p.arrow]);
+            d.extend([p.radius, p.opacity, f.scale, p.arrow, p.more[0], p.more[1], 0.0, 0.0]);
             pen.points(&view, 0);
             pen.numbers(&d, 1);
             pen.program(&self.plate);
@@ -841,6 +843,12 @@ impl Press {
                 self.cards(pen, f, &p.cards, &view);
                 self.marks(pen, f, &p.marks, &view);
                 pen.within(f, 0.0);
+                if p.more != [0.0; 2] {
+                    d[10] = 1.0;
+                    pen.numbers(&d, 1);
+                    pen.program(&self.plate);
+                    pen.plane();
+                }
             }
         }
     }
@@ -903,6 +911,19 @@ impl Press {
                 let _: () = send(work, sel!("commit"), ());
             }
             true
+        })
+    }
+
+    /// The time of the card for a frame, in milliseconds: the median of `n` in a row.
+    pub fn cost(&mut self, f: &Frame, n: usize) -> f64 {
+        pool(|| unsafe {
+            let how = self.gpu.describe(BGRA, f.w as usize, f.h as usize, false);
+            set(how, sel!("setUsage:"), 1usize | 4);
+            set(how, sel!("setStorageMode:"), 2usize);
+            let to = Obj::own(send(self.gpu.device.id(), sel!("newTextureWithDescriptor:"), (how,))).unwrap();
+            let all: Vec<Id> = (0..n).map(|_| { let w = self.work(f, to.id()).unwrap(); let _: () = send(w, sel!("commit"), ()); w }).collect();
+            let _: () = send(all[n - 1], sel!("waitUntilCompleted"), ());
+            (send::<f64, _>(all[n - 1], sel!("GPUEndTime"), ()) - send::<f64, _>(all[n / 4], sel!("GPUEndTime"), ())) * 1e3 / (n - 1 - n / 4) as f64
         })
     }
 

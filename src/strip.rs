@@ -300,7 +300,9 @@ impl Strip {
                     marks.push(Mark { at: [x + w - 20.0, y - 3.0, 14.0, 26.0].map(|v| v * px), ribbon: true, on: 1.0, light: 1.0 });
                 }
             }
-            out.push(Plate { at: [p.x, p.y, p.w, p.h].map(|v| v * px), radius: 11.0 * px, opacity: 1.0, arrow: -1.0, cards, marks });
+            // How much of the pages is beyond each side.
+            let more = [self.roll.at, self.roll.most - self.roll.at].map(|v| (v / 24.0).clamp(0.0, 1.0));
+            out.push(Plate { at: [p.x, p.y, p.w, p.h].map(|v| v * px), radius: 11.0 * px, opacity: 1.0, arrow: -1.0, more, cards, marks });
         }
         if let Some(s) = self.last.filter(|_| self.bubble.at > 0.0) {
             let on = self.bubble.at.clamp(0.0, 1.0);
@@ -315,7 +317,7 @@ impl Strip {
             let mut cards = Vec::new();
             self.sheet(&mut cards, &pages, &wide, x + 10.0, y + 10.0, LARGE, 0.0, px);
             cards.iter_mut().for_each(|c| (c.opacity, c.shadow) = (on, c.shadow * on));
-            out.push(Plate { at: [x, y, w, LARGE + 20.0].map(|v| v * px), radius: 9.0 * px, opacity: on, arrow: s.x * px, cards, marks: Vec::new() });
+            out.push(Plate { at: [x, y, w, LARGE + 20.0].map(|v| v * px), radius: 9.0 * px, opacity: on, arrow: s.x * px, more: [0.0; 2], cards, marks: Vec::new() });
         }
         out
     }
