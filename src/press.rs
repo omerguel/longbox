@@ -202,7 +202,7 @@ pub fn paper_of(px: &[u8], w: usize, h: usize) -> u32 {
             *s += *v as u32;
         }
     }
-    (sum[2] / 4) << 16 | (sum[1] / 4) << 8 | sum[0] / 4
+    (sum[2] / 4) << 16 | (sum[1] / 4) << 8 | (sum[0] / 4)
 }
 
 // What there is to draw. All lengths are pixels.

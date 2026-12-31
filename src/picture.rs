@@ -236,22 +236,22 @@ pub fn shrink(px: &[u8], w: usize, h: usize, row: usize, high: usize) -> Small {
                     let mut y = y0;
                     let high = (y1 - y0) as u64;
                     while y < y1 {
-                        let next = ((y >> 8) + 1 << 8).min(y1);
+                        let next = (((y >> 8) + 1) << 8).min(y1);
                         let k = (next - y) as u32;
                         let from = &px[(y >> 8) * row..][..w * 4];
-                        for (s, c) in sums.iter_mut().zip(from.chunks_exact(4)) {
+                        for (s, c) in sums.iter_mut().zip(from.as_chunks::<4>().0) {
                             s[0] += c[2] as u32 * k;
                             s[1] += c[1] as u32 * k;
                             s[2] += c[0] as u32 * k;
                         }
                         y = next;
                     }
-                    for (j, c) in to.chunks_exact_mut(4).enumerate() {
+                    for (j, c) in to.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let (x0, x1) = (xs[j], xs[j + 1]);
                         let mut sum = [0u64; 3];
                         let mut x = x0;
                         while x < x1 {
-                            let next = ((x >> 8) + 1 << 8).min(x1);
+                            let next = (((x >> 8) + 1) << 8).min(x1);
                             for (s, v) in sum.iter_mut().zip(sums[x >> 8]) {
                                 *s += v as u64 * (next - x) as u64;
                             }
@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(last, [176, 7, 232, 255]);
         // Sizes that do not divide keep one colour as it is.
         let one = shrink(&[9, 8, 7, 0].repeat(101 * 77), 101, 77, 404, 50);
-        assert!(one.px.chunks_exact(4).all(|c| c == [7, 8, 9, 255]));
+        assert!(one.px.as_chunks::<4>().0.iter().all(|c| c == &[7, 8, 9, 255]));
         // It never gets larger.
         assert_eq!(shrink(&[1; 16], 2, 2, 8, 960).h, 2);
     }

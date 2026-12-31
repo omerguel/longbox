@@ -117,7 +117,10 @@ impl Sheet {
 
     /// Puts it over all that Coffee draws in `below`, the view of the window. Coffee does not know of it:
     /// for a view that it knows it draws in a slower way.
-    pub fn hang(&self, below: Id) {
+    ///
+    /// # Safety
+    /// `below` is a live view or nil, and the caller is in the main thread.
+    pub unsafe fn hang(&self, below: Id) {
         unsafe {
             let at: Id = send(self.view.id(), sel!("superview"), ());
             if at == below || below == NIL {

@@ -832,7 +832,8 @@ impl App {
         let frame = self.frame();
         let Some(press) = self.press.as_mut().filter(|_| self.drawn.as_ref() != Some(&frame)) else { return };
         let Some(sheet) = &mut self.sheet else { return };
-        sheet.hang(cx.ns_view(cx.this_window()));
+        // SAFETY: the window is open while it renders, and this is the main thread.
+        unsafe { sheet.hang(cx.ns_view(cx.this_window())) };
         if press.draw(&frame, sheet) {
             self.drawn = Some(frame);
         } else {
@@ -1411,7 +1412,7 @@ pub fn setup(cx: &mut Cx) -> Entity<App> {
 fn file_path(url: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let rest = url.strip_prefix("file://")?;
-    let bytes = rest[rest.find('/')?..].as_bytes();
+    let bytes = &rest.as_bytes()[rest.find('/')?..];
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {

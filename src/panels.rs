@@ -628,7 +628,7 @@ fn edge_of(p: &Small) -> Option<[i32; 3]> {
 /// Finds the thin lines of ink, the thin lines of paper and the places where two pictures touch.
 fn seams_of(p: &Small) -> Vec<Paper> {
     let (w, h) = (p.w, p.h);
-    let light: Vec<u8> = p.px.chunks_exact(4).map(|c| ((c[0] as u32 * 3 + c[1] as u32 * 6 + c[2] as u32) / 10) as u8).collect();
+    let light: Vec<u8> = p.px.as_chunks::<4>().0.iter().map(|c| ((c[0] as u32 * 3 + c[1] as u32 * 6 + c[2] as u32) / 10) as u8).collect();
     let light = &light;
     std::thread::scope(|s| {
         let kinds: Vec<_> = (0..3)
@@ -703,7 +703,7 @@ fn seam(p: &Small, light: &[u8], i: usize, far: usize, kind: u8) -> u8 {
 fn paper(p: &Small, colour: [i32; 3], near: i32, least: f32) -> Paper {
     let (w, h) = (p.w, p.h);
     let most = (STRIP * HIGH as f32) as usize;
-    let on: Vec<bool> = p.px.chunks_exact(4).map(|c| (0..3).all(|k| (c[k] as i32 - colour[k]).abs() <= near)).collect();
+    let on: Vec<bool> = p.px.as_chunks::<4>().0.iter().map(|c| (0..3).all(|k| (c[k] as i32 - colour[k]).abs() <= near)).collect();
     let (mut across, mut down) = (vec![0u8; w * h], vec![0u8; w * h]);
     for x in 0..w {
         let mut y = 0;

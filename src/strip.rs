@@ -267,8 +267,9 @@ impl Strip {
         }
     }
 
-    /// Some pages side by side, with one shadow and one ring.
-    fn sheet(&self, out: &mut Vec<Card>, pages: &[usize], wide: &[f32], x: f32, y: f32, h: f32, ring: f32, px: f32) {
+    /// Some pages side by side, with one shadow and one ring. `at` is their upper left corner and their
+    /// height.
+    fn sheet(&self, out: &mut Vec<Card>, pages: &[usize], wide: &[f32], [x, y, h]: [f32; 3], ring: f32, px: f32) {
         let w: f32 = wide.iter().sum();
         out.push(Card { at: [x, y, w, h].map(|v| v * px), flat: true, radius: 1.0 * px, ring, paper: 0x3a3d42, mix: 0.0, shadow: 0.9, ..Card::default() });
         let mut x = x;
@@ -296,7 +297,7 @@ impl Strip {
                 let wide: Vec<f32> = l.wide.iter().map(|w| w * k).collect();
                 let (w, h) = (l.w * k, PAGE * k);
                 let (x, y) = (p.x + x - (w - l.w) / 2.0, p.y + PAD + PAGE - h - 2.0 * lift);
-                self.sheet(&mut cards, &l.pages, &wide, x, y, h, ring.clamp(0.0, 1.0), px);
+                self.sheet(&mut cards, &l.pages, &wide, [x, y, h], ring.clamp(0.0, 1.0), px);
                 if l.pages.iter().any(|m| r.marks.contains(m)) {
                     marks.push(Mark { at: [x + w - 20.0, y - 3.0, 14.0, 26.0].map(|v| v * px), ribbon: true, on: 1.0, light: 1.0 });
                 }
@@ -316,7 +317,7 @@ impl Strip {
             let x = (s.x - w / 2.0).clamp(12.0, (r.w - w - 12.0).max(12.0)).round();
             let y = TOOLBAR + 13.0 - 10.0 * (1.0 - on);
             let mut cards = Vec::new();
-            self.sheet(&mut cards, &pages, &wide, x + 10.0, y + 10.0, LARGE, 0.0, px);
+            self.sheet(&mut cards, &pages, &wide, [x + 10.0, y + 10.0, LARGE], 0.0, px);
             cards.iter_mut().for_each(|c| (c.opacity, c.shadow) = (on, c.shadow * on));
             out.push(Plate { at: [x, y, w, LARGE + 20.0].map(|v| v * px), radius: 9.0 * px, opacity: on, arrow: s.x * px, more: [0.0; 2], cards, marks: Vec::new() });
         }

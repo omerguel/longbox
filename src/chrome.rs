@@ -512,7 +512,7 @@ impl App {
         .h(16)
         .ax(Role::Slider)
         .label("Page")
-        .ax_value(&show.ends.concat())
+        .ax_value(self.reader.numbers())
         .on_adjust(|this: &mut App, e, cx| this.turn(e.value > 0.0, cx))
         .on_drag(|this: &mut App, e, cx| {
             if let Some(b) = cx.anchor("track") {
