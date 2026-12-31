@@ -11,6 +11,7 @@ pub mod panels;
 pub mod picture;
 pub mod press;
 pub mod reader;
+pub mod sheet;
 pub mod shelf;
 pub mod store;
 pub mod strip;

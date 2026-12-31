@@ -9,9 +9,10 @@ use crate::motion::{Clock, Glide, Motions, smoothstep};
 use crate::objc::{Id, NIL, class, pool, send};
 use crate::panels::panels;
 use crate::picture::{self, Picture};
-use crate::press::{Frame, Gpu, Press, Sheet, Stage};
+use crate::press::{Frame, Gpu, Pill, Press, Stage};
 use crate::reader::{Pic, Place, Read, Reader, Stand, Ways};
 use crate::sel;
+use crate::sheet::Sheet;
 use crate::shelf::Shelves;
 use crate::store::{self, Comic, Record, Store};
 use crate::strip::{PAGE, Scrub, Strip};
@@ -58,7 +59,7 @@ pub struct App {
     pub still: bool,
     pub motions: Motions,
     pub size: Size,
-    scale: f32,
+    pub scale: f32,
     /// Whether the window fills the display.
     pub full: bool,
 
@@ -73,12 +74,16 @@ pub struct App {
     pub acted: f64,
     pub on_bar: bool,
     pub wants_bar: bool,
+    /// The lower edge of the toolbar.
+    pub bar: f32,
     pub searches: bool,
     pub over_invite: bool,
     pub press_invite: bool,
-    /// The knob beside the shelves: whether the pointer is on it, and where a hand has it.
+    /// The knob beside the shelves: whether the pointer is on it, where a hand has it, and how it
+    /// looks now. The place of the button in an empty library.
     over_knob: bool,
     knob: Option<f32>,
+    pub pills: Vec<Pill>,
 
     save: Option<Timer>,
     /// A file to open when it is on the shelf.
@@ -134,11 +139,13 @@ impl App {
             acted: 0.0,
             on_bar: false,
             wants_bar: false,
+            bar: TOOLBAR,
             searches: false,
             over_invite: false,
             press_invite: false,
             over_knob: false,
             knob: None,
+            pills: Vec::new(),
             save: None,
             pending: None,
             store,
@@ -704,10 +711,12 @@ impl App {
             h: (self.size.h * px).round() as u32,
             scale: px,
             top: r.top * px,
+            bar: (self.bar * px).round(),
             shelf: (up < 1.0).then(|| self.shelves.picture(|p| records.get(p).map_or((0.0, false), |r| (r.part, r.back)))),
             table: up,
             book: (r.show == Stand::On).then(|| r.stage()),
             beside,
+            pills: self.pills.clone(),
             plates: if r.show == Stand::On { self.strip.plates(r) } else { Vec::new() },
         }
     }
@@ -716,14 +725,12 @@ impl App {
     fn paint(&mut self, cx: &mut Cx) {
         let frame = self.frame();
         let Some(press) = self.press.as_mut().filter(|_| self.drawn.as_ref() != Some(&frame)) else { return };
-        let Some(sheet) = &self.sheet else { return };
-        let window: Id = cx.ns_window(cx.this_window());
-        // While the user changes the size of the window, all parts of it must come together.
-        let along = window != NIL && unsafe { send::<bool, _>(window, sel!("inLiveResize"), ()) };
-        if press.draw(&frame, sheet, along) {
+        let Some(sheet) = &mut self.sheet else { return };
+        sheet.hang(cx.ns_view(cx.this_window()));
+        if press.draw(&frame, sheet) {
             self.drawn = Some(frame);
         } else {
-            // The display had no free picture.
+            // The display holds all slates, so the next frame shows it.
             self.moves = true;
         }
     }
@@ -859,7 +866,16 @@ impl App {
         let room = view - 12.0;
         let long = (room * view / (view + r.most)).max(44.0);
         let y = 6.0 + (room - long) * (r.at / r.most).clamp(0.0, 1.0);
-        let w = 7.0 + 3.0 * thick;
+        if on > 0.0 {
+            // It lies on the wood, so the card draws it.
+            let w = 7.0 + 3.0 * thick;
+            let at = [self.size.w - 4.0 - w, TOOLBAR + y, w, long];
+            let pill = |by: f32, rgb: [f32; 3], a: f32| {
+                let [x, y, w, h] = at.map(|v| v * self.scale);
+                Pill { at: [x - by, y - by, w + by * 2.0, h + by * 2.0], colour: [rgb[0], rgb[1], rgb[2], a * on], soft: 0.0, hole: false }
+            };
+            self.pills.extend([pill(self.scale, [0.0; 3], 0.42), pill(0.0, [0.96, 0.94, 0.91], 0.78)]);
+        }
         Some(
             stack()
                 .absolute()
@@ -878,22 +894,7 @@ impl App {
                     }
                     Phase::Ended => this.knob = None,
                     _ => this.roll_to(e.pos.y, room, long),
-                })
-                .child(
-                    canvas(move |c, b| {
-                        let r = b.w / 2.0;
-                        c.rounded(Rect::new(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0), r + 1.0, rgba(0x00000066));
-                        c.rounded(b, r, rgba(0xf4efe8c4));
-                    })
-                    .absolute()
-                    .right(4)
-                    .top(y)
-                    .w(w)
-                    .h(long)
-                    .opacity(on)
-                    .above_native()
-                    .passthrough(),
-                ),
+                }),
         )
     }
 
@@ -1072,11 +1073,11 @@ impl View for App {
         let awake = cx.is_key_window() || cx.is_headless();
         self.awake = self.motions.to("awake", if awake { 1.0 } else { 0.0 }, 18.0).clamp(0.0, 1.0);
 
-        // One view for all pictures. It lets the input through to the layers here.
+        self.pills.clear();
+        // One view for all pictures. It lets the input through to the nodes here.
         if self.sheet.is_none() && !cx.is_headless() {
-            self.sheet = self.gpu.as_ref().and_then(Sheet::new);
+            self.sheet = self.gpu.as_ref().and_then(|_| Sheet::new());
         }
-        let sheet = self.sheet.as_ref().map(|s| unsafe { native::view(s.view()) }.absolute().inset(0).passthrough());
         let open = self.reader.is_open();
         let body = if open { self.table() } else { self.library(cx) };
         let invitation = if open { None } else { self.invitation() };
@@ -1134,7 +1135,6 @@ impl View for App {
                     cx.focus_range("search", n..n);
                 }
             })
-            .child(sheet)
             .child(body)
             .child(invitation)
             .child(bar)

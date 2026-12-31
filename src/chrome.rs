@@ -3,6 +3,7 @@
 
 use crate::app::App;
 use crate::motion::{Spring as Pull, lerp, smoothstep};
+use crate::press::Pill;
 use coffee::*;
 
 pub const TOOLBAR: f32 = 62.0;
@@ -246,9 +247,6 @@ fn scratches(c: &mut Canvas, tex: &Pixels, r: Rect) {
 fn paint_aqua(c: &mut Canvas, b: Rect, l: Look) {
     let r = b.h / 2.0;
     let d = l.down;
-    for (i, a) in [(6.0, 0.05), (4.0, 0.08), (2.0, 0.12), (1.0, 0.16)] {
-        c.rounded(Rect::new(b.x - i, b.y - i + 2.5, b.w + i * 2.0, b.h + i * 2.0), r + i, shade(a));
-    }
     c.rect_gradient_curve(b, r, Curve::Circular, &down(&[(0.0, rgb(0x1d3f78)), (1.0, rgb(0x3b6cb0))]));
     let f = inset(b, 1.0);
     let glow = l.lit * 0.5 * (1.0 - d);
@@ -329,11 +327,12 @@ impl App {
         let hides = full && self.reader.is_open();
         let shows = self.motions.to("bar", if !hides || self.wants_bar { 1.0 } else { 0.0 }, 16.0);
         let plate = if full { self.motions.to("plate", if hides { 30.0 } else { 0.0 }, 16.0) } else { 0.0 };
+        let high = TOOLBAR + plate;
+        let up = high * (1.0 - shows);
+        self.bar = (high - up).max(0.0);
         if shows <= 0.001 {
             return stack().absolute().w(0).h(0);
         }
-        let high = TOOLBAR + plate;
-        let over = self.reader.top == 0.0;
         let (awake, tex) = (self.awake, self.brushed.clone());
         let metal = canvas(move |c, b| {
             let top = mix(0xeeeff0, 0xdcdee0, awake);
@@ -384,12 +383,7 @@ impl App {
             .on_hover(|this: &mut App, e, _| this.on_bar = e.value > 0.5)
             .child(metal.absolute().inset(0))
             .child(all)
-            // Its shadow on the pages. Below the usual place of the bar, the card draws it.
-            .when(over, |n| {
-                n.child(canvas(|c, b| c.rect_gradient(b, 0.0, &down(&[(0.0, shade(0.50)), (0.35, shade(0.18)), (1.0, shade(0.0))]))).absolute().left(0).right(0).top(high).h(12).passthrough())
-            })
-            .offset(0.0, -(high + 12.0) * (1.0 - shows))
-            .when(full, |n| n.above_native())
+            .offset(0.0, -up)
     }
 
     fn search(&mut self) -> Node {
@@ -588,7 +582,7 @@ impl App {
         )
     }
 
-    /// The button in an empty library. It lies above the shelf.
+    /// The button in an empty library. The shelf has a hole for it.
     pub fn invitation(&mut self) -> Option<Node> {
         let empty = self.scanned && self.comics.is_empty();
         let on = self.motions.from("invite", 0.0, if empty { 1.0 } else { 0.0 }, 14.0);
@@ -597,24 +591,27 @@ impl App {
         }
         let l = self.look("aqua", self.press_invite, self.over_invite, false);
         let title = "Add Comics…";
-        let b = canvas(move |c, b| paint_aqua(c, b, l));
+        let (w, h) = (152.0, 34.0);
+        let (x, y) = (((self.size.w - w) / 2.0).round(), ((TOOLBAR + self.size.h - h) / 2.0).round());
+        // The wood gets its shadow, and then the hole.
+        let px = self.scale;
+        let pill = |x: f32, y: f32, a: f32, soft: f32| Pill { at: [x, y, w, h].map(|v| v * px), colour: [0.0, 0.0, 0.0, a * on], soft: soft * px, hole: soft == 0.0 };
+        self.pills.extend([pill(x, y + 4.0, 0.55, 6.0), pill(x, y + 1.0, 0.45, 1.5), pill(x, y, 1.0, 0.0)]);
+        let words = |c: Color| row().absolute().inset(0).items_center().justify_center().child(label(title, 13.0).color(c));
         Some(
-            stack().absolute().left(0).right(0).top(TOOLBAR).bottom(0).passthrough().above_native().child(
-                stack()
-                    .absolute()
-                    .center_x()
-                    .center_y()
-                    .w(152)
-                    .h(34)
-                    .opacity(on)
-                    .label(title)
-                    .on_hover(|this: &mut App, e, _| this.over_invite = e.value > 0.5)
-                    .on_drag(|this: &mut App, e, _| this.press_invite = e.phase != Phase::Ended)
-                    .on_click(|this: &mut App, _, cx| this.pick(cx))
-                    .child(b.absolute().inset(0))
-                    .child(row().absolute().inset(0).items_center().justify_center().child(label(title, 13.0).color(light(0.45))).offset(0.0, 1.0).ax_hidden())
-                    .child(row().absolute().inset(0).items_center().justify_center().child(label(title, 13.0).color(rgb(0x0b2347)))),
-            ),
+            stack()
+                .absolute()
+                .left(x)
+                .top(y)
+                .w(w)
+                .h(h)
+                .label(title)
+                .on_hover(|this: &mut App, e, _| this.over_invite = e.value > 0.5)
+                .on_drag(|this: &mut App, e, _| this.press_invite = e.phase != Phase::Ended)
+                .on_click(|this: &mut App, _, cx| this.pick(cx))
+                .child(canvas(move |c, b| paint_aqua(c, b, l)).absolute().inset(0))
+                .child(words(light(0.45)).offset(0.0, 1.0).ax_hidden())
+                .child(words(rgb(0x0b2347))),
         )
     }
 }

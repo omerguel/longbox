@@ -1,24 +1,16 @@
 //! Draws all the pictures of the app with Metal: the shelf, the table, the book and the strip.
 
-use crate::objc::{Id, NIL, Obj, class, make_class, pool, send, text, words};
+use crate::objc::{Id, NIL, Obj, class, pool, send, text, words};
 use crate::panels::{HIGH, Small};
 use crate::picture::{Picture, shrink};
 use crate::sel;
+use crate::sheet::Sheet;
 use crate::turn::{Fold, LEAVES};
-use std::ffi::{CStr, c_void};
-use std::sync::OnceLock;
+use std::ffi::c_void;
 
 #[link(name = "Metal", kind = "framework")]
 unsafe extern "C" {
     fn MTLCreateSystemDefaultDevice() -> Id;
-}
-#[link(name = "QuartzCore", kind = "framework")]
-unsafe extern "C" {}
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    static kCGColorSpaceSRGB: *const c_void;
-    fn CGColorSpaceCreateWithName(name: *const c_void) -> *const c_void;
-    fn CGColorSpaceRelease(space: *const c_void);
 }
 unsafe extern "C" {
     fn dispatch_data_create(bytes: *const c_void, len: usize, queue: Id, free: Id) -> Id;
@@ -50,22 +42,17 @@ struct Scissor {
     h: usize,
 }
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq)]
-struct Wide {
-    w: f64,
-    h: f64,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Frame4 {
+struct Port {
     x: f64,
     y: f64,
     w: f64,
     h: f64,
+    near: f64,
+    far: f64,
 }
 
 /// `MTLPixelFormatBGRA8Unorm_sRGB` and `Depth32Float`.
-const BGRA: usize = 81;
+pub(crate) const BGRA: usize = 81;
 const DEPTH: usize = 252;
 const SAMPLES: usize = 4;
 /// `MTLStorageModePrivate` and `MTLStorageModeMemoryless`.
@@ -93,11 +80,13 @@ pub struct Texture {
     pub h: u32,
 }
 
-/// The graphics card and the line of its work. All threads can use them.
+/// The graphics card and the lines of its work. All threads can use them. The pictures that come from
+/// the threads have a line of their own, so a frame never waits for them.
 #[derive(Clone)]
 pub struct Gpu {
-    device: Obj,
+    pub(crate) device: Obj,
     line: Obj,
+    side: Obj,
     /// Whether the card can keep pictures in half of the memory.
     packs: bool,
 }
@@ -111,7 +100,7 @@ pub struct Printed {
     pub small: Option<Small>,
 }
 
-fn set<A>(obj: Id, sel: Id, to: A)
+pub(crate) fn set<A>(obj: Id, sel: Id, to: A)
 where
     (A,): crate::objc::Args<()>,
 {
@@ -124,13 +113,14 @@ impl Gpu {
         pool(|| unsafe {
             let device = Obj::own(MTLCreateSystemDefaultDevice())?;
             let line = Obj::own(send(device.id(), sel!("newCommandQueue"), ()))?;
+            let side = Obj::own(send(device.id(), sel!("newCommandQueue"), ()))?;
             // `MTLGPUFamilyApple8`, from the M2 on.
             let packs: bool = send(device.id(), sel!("supportsFamily:"), (1008isize,));
-            Some(Gpu { device, line, packs })
+            Some(Gpu { device, line, side, packs })
         })
     }
 
-    fn describe(&self, format: usize, w: usize, h: usize, mips: bool) -> Id {
+    pub(crate) fn describe(&self, format: usize, w: usize, h: usize, mips: bool) -> Id {
         unsafe { send(class(c"MTLTextureDescriptor"), sel!("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), (format, w, h, mips)) }
     }
 
@@ -153,7 +143,7 @@ impl Gpu {
                 set(how, sel!("setCompressionType:"), 1isize);
             }
             let out = Obj::own(send(self.device.id(), sel!("newTextureWithDescriptor:"), (how,)))?;
-            let work: Id = send(self.line.id(), sel!("commandBuffer"), ());
+            let work: Id = send(self.side.id(), sel!("commandBuffer"), ());
             let pen: Id = send(work, sel!("blitCommandEncoder"), ());
             let _: () = send(
                 pen,
@@ -163,6 +153,8 @@ impl Gpu {
             let _: () = send(pen, sel!("generateMipmapsForTexture:"), (out.id(),));
             let _: () = send(pen, sel!("endEncoding"), ());
             let _: () = send(work, sel!("commit"), ());
+            // The other line does not wait for this one, so the picture must be complete now.
+            let _: () = send(work, sel!("waitUntilCompleted"), ());
             Some(Texture { obj: out, w: w as u32, h: h as u32 })
         }
     }
@@ -383,19 +375,34 @@ pub struct Plate {
     pub marks: Vec<Mark>,
 }
 
+/// A long rounded shape in one colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pill {
+    pub at: [f32; 4],
+    /// Red, green and blue as in sRGB, and the opacity.
+    pub colour: [f32; 4],
+    /// How soft its edge is.
+    pub soft: f32,
+    /// Whether it is a hole in the picture. What Coffee draws there shows.
+    pub hole: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     pub w: u32,
     pub h: u32,
-    /// The pixels of a point, and the lower edge of the toolbar.
+    /// The pixels of a point, and the upper edge of the shelf and the table.
     pub scale: f32,
     pub top: f32,
+    /// The lower edge of the toolbar. In full screen it moves over the table.
+    pub bar: f32,
     pub shelf: Option<Shelf>,
     /// How much the table hides the shelf.
     pub table: f32,
     pub book: Option<Stage>,
     /// The pages beside the present ones.
     pub beside: Vec<Stage>,
+    pub pills: Vec<Pill>,
     pub plates: Vec<Plate>,
 }
 
@@ -477,6 +484,8 @@ pub struct Press {
     mark: Obj,
     table: Obj,
     veil: Obj,
+    pill: Obj,
+    hole: Obj,
     plate: Obj,
     ground: Obj,
     page: Obj,
@@ -513,22 +522,24 @@ impl Press {
             };
             let Some(all) = all else { return Err(words(send(fault, sel!("localizedDescription"), ()))) };
             let kinds = [
-                ("plane_v", "shelf_f", true),
-                ("shade_v", "shade_f", true),
-                ("card_v", "card_f", true),
-                ("mark_v", "mark_f", true),
-                ("plane_v", "table_f", true),
-                ("plane_v", "veil_f", true),
-                ("plate_v", "plate_f", true),
-                ("ground_v", "ground_f", true),
-                ("page_v", "page_f", true),
-                ("leaf_v", "leaf_f", true),
-                ("mask_v", "mask_f", false),
+                ("plane_v", "shelf_f", Ink::Over),
+                ("shade_v", "shade_f", Ink::Over),
+                ("card_v", "card_f", Ink::Over),
+                ("mark_v", "mark_f", Ink::Over),
+                ("plane_v", "table_f", Ink::Over),
+                ("plane_v", "veil_f", Ink::Over),
+                ("pill_v", "pill_f", Ink::Over),
+                ("pill_v", "pill_f", Ink::Hole),
+                ("plate_v", "plate_f", Ink::Over),
+                ("ground_v", "ground_f", Ink::Over),
+                ("page_v", "page_f", Ink::Over),
+                ("leaf_v", "leaf_f", Ink::Over),
+                ("mask_v", "mask_f", Ink::Depth),
             ];
             // Each program is work for one thread.
             let (all, gpu_ref) = (&all, &gpu);
             let programs: Vec<Result<Obj, String>> = std::thread::scope(|s| {
-                let work: Vec<_> = kinds.iter().map(|&(v, f, shows)| s.spawn(move || pool(|| gpu_ref.program(all, v, f, shows, SAMPLES)))).collect();
+                let work: Vec<_> = kinds.iter().map(|&(v, f, ink)| s.spawn(move || pool(|| gpu_ref.program(all, v, f, ink, SAMPLES)))).collect();
                 work.into_iter().map(|w| w.join().unwrap()).collect()
             });
             let mut programs = programs.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter();
@@ -541,6 +552,8 @@ impl Press {
                     mark: next(),
                     table: next(),
                     veil: next(),
+                    pill: next(),
+                    hole: next(),
                     plate: next(),
                     ground: next(),
                     page: next(),
@@ -567,9 +580,16 @@ impl Press {
     }
 }
 
+/// What a program does to the picture: it draws over it, makes a hole in it, or leaves only its depth.
+#[derive(Clone, Copy, PartialEq)]
+enum Ink {
+    Over,
+    Hole,
+    Depth,
+}
+
 impl Gpu {
-    /// With `shows` it draws colours, and else only the depth.
-    fn program(&self, all: &Obj, v: &str, f: &str, shows: bool, samples: usize) -> Result<Obj, String> {
+    fn program(&self, all: &Obj, v: &str, f: &str, ink: Ink, samples: usize) -> Result<Obj, String> {
         unsafe {
             let find = |name: &str| Obj::own(send(all.id(), sel!("newFunctionWithName:"), (text(name),))).ok_or(format!("{name} is not there"));
             let (vertex, fragment) = (find(v)?, find(f)?);
@@ -583,13 +603,14 @@ impl Gpu {
             let colours: Id = send(how.id(), sel!("colorAttachments"), ());
             let colour: Id = send(colours, sel!("objectAtIndexedSubscript:"), (0usize,));
             set(colour, sel!("setPixelFormat:"), BGRA);
-            if !shows {
+            if ink == Ink::Depth {
                 set(colour, sel!("setWriteMask:"), 0usize);
             }
             set(colour, sel!("setBlendingEnabled:"), samples > 1);
             // The colours have their opacity in them already.
-            set(colour, sel!("setSourceRGBBlendFactor:"), 1usize);
-            set(colour, sel!("setSourceAlphaBlendFactor:"), 1usize);
+            let own = if ink == Ink::Hole { 0usize } else { 1 };
+            set(colour, sel!("setSourceRGBBlendFactor:"), own);
+            set(colour, sel!("setSourceAlphaBlendFactor:"), own);
             set(colour, sel!("setDestinationRGBBlendFactor:"), 5usize);
             set(colour, sel!("setDestinationAlphaBlendFactor:"), 5usize);
             let mut fault = NIL;
@@ -625,7 +646,7 @@ impl Gpu {
 
     /// Draws a material one time into a texture.
     fn bake(&self, all: &Obj, what: &str, w: usize, h: usize) -> Option<Texture> {
-        let program = self.program(all, "bake_v", what, true, 1).inspect_err(|e| eprintln!("{e}")).ok()?;
+        let program = self.program(all, "bake_v", what, Ink::Over, 1).inspect_err(|e| eprintln!("{e}")).ok()?;
         unsafe {
             let how = self.describe(BGRA, w, h, true);
             set(how, sel!("setStorageMode:"), OWN_MEMORY);
@@ -775,7 +796,7 @@ impl Press {
             (0..n).for_each(|i| self.leaf(pen, s, i, false));
         }
         pen.depth(if hides { &self.behind } else { &self.any_depth });
-        pen.within(f, f.top);
+        pen.within(f, f.bar);
         if let Some(b) = f.shelf.as_ref().filter(|_| f.table < 1.0) {
             let mut d = view.to_vec();
             d.extend([b.row, b.board, b.front, b.first, b.glow, b.light, 0.0, 0.0]);
@@ -787,7 +808,7 @@ impl Press {
             self.cards(pen, f, &b.cards, &view);
         }
         let mut table = view.to_vec();
-        table.extend([f.table, 0.0, 0.0, 0.0]);
+        table.extend([f.table, f.bar, 0.0, 0.0]);
         if f.table > 0.0 {
             pen.numbers(&table, 0);
             pen.program(&self.table);
@@ -808,13 +829,23 @@ impl Press {
                 self.pages(pen, b);
             }
         }
-        if f.top > 0.0 {
+        for p in &f.pills {
+            let [r, g, b, a] = p.colour;
+            let mut d = p.at.to_vec();
+            d.extend([r, g, b].map(|v| v.powf(2.2) * a));
+            d.extend([a, p.soft, 0.0, 0.0, 0.0]);
+            pen.points(&view, 0);
+            pen.numbers(&d, 1);
+            pen.program(if p.hole { &self.hole } else { &self.pill });
+            pen.plane();
+        }
+        if f.bar > 0.0 {
             pen.numbers(&table, 0);
             pen.program(&self.veil);
             pen.plane();
         }
         // A page that turns is above the toolbar, but not when the book already goes below that.
-        if s.top >= f.top {
+        if s.top >= f.bar {
             pen.within(f, 0.0);
         }
         if n > 0 {
@@ -855,9 +886,12 @@ impl Press {
 
     /// Draws into the texture `to`. The orders are ready to go.
     fn work(&mut self, f: &Frame, to: Id) -> Option<Id> {
-        if self.targets.as_ref().is_none_or(|t| (t.0, t.1) != (f.w, f.h)) {
+        // `to` can be larger than the picture, which lies at its upper left.
+        let size: (usize, usize) = unsafe { (send(to, sel!("width"), ()), send(to, sel!("height"), ())) };
+        let (w, h) = (size.0 as u32, size.1 as u32);
+        if self.targets.as_ref().is_none_or(|t| (t.0, t.1) != (w, h)) {
             self.targets = None;
-            self.targets = Some((f.w, f.h, self.gpu.target(BGRA, f.w, f.h)?, self.gpu.target(DEPTH, f.w, f.h)?));
+            self.targets = Some((w, h, self.gpu.target(BGRA, w, h)?, self.gpu.target(DEPTH, w, h)?));
         }
         let (_, _, colour, deep) = self.targets.as_ref()?;
         unsafe {
@@ -875,41 +909,28 @@ impl Press {
             set(d, sel!("setStoreAction:"), 0usize);
             let work: Id = send(self.gpu.line.id(), sel!("commandBuffer"), ());
             let pen: Id = send(work, sel!("renderCommandEncoderWithDescriptor:"), (pass,));
+            set(pen, sel!("setViewport:"), Port { x: 0.0, y: 0.0, w: f.w as f64, h: f.h as f64, near: 0.0, far: 1.0 });
             self.encode(&Pen(pen), f);
             let _: () = send(pen, sel!("endEncoding"), ());
             Some(work)
         }
     }
 
-    /// Draws into the layer of `sheet`. With `along`, the picture comes in the same moment as the other
-    /// changes of the window. False when there is no picture to draw into.
-    pub fn draw(&mut self, f: &Frame, sheet: &Sheet, along: bool) -> bool {
+    /// Draws into `sheet`. The picture comes with the other changes of the window. False when the card
+    /// has no room for it.
+    pub fn draw(&mut self, f: &Frame, sheet: &mut Sheet) -> bool {
         if f.w == 0 || f.h == 0 || f.w > 16384 || f.h > 16384 {
             return false;
         }
-        pool(|| unsafe {
-            let layer = sheet.layer();
-            let size = Wide { w: f.w as f64, h: f.h as f64 };
-            if send::<Wide, _>(layer, sel!("drawableSize"), ()) != size {
-                set(layer, sel!("setDrawableSize:"), size);
-            }
-            if send::<f64, _>(layer, sel!("contentsScale"), ()) != f.scale as f64 {
-                set(layer, sel!("setContentsScale:"), f.scale as f64);
-            }
-            set(layer, sel!("setPresentsWithTransaction:"), along);
-            let shows: Id = send(layer, sel!("nextDrawable"), ());
-            if shows.is_null() {
-                return false;
-            }
-            let Some(work) = self.work(f, send(shows, sel!("texture"), ())) else { return false };
-            if along {
+        pool(|| {
+            let Some((i, to)) = sheet.next(&self.gpu, f.w, f.h) else { return false };
+            let Some(work) = self.work(f, to.id()) else { return false };
+            unsafe {
                 let _: () = send(work, sel!("commit"), ());
+                // The window server waits for work that the card knows about.
                 let _: () = send(work, sel!("waitUntilScheduled"), ());
-                let _: () = send(shows, sel!("present"), ());
-            } else {
-                let _: () = send(work, sel!("presentDrawable:"), (shows,));
-                let _: () = send(work, sel!("commit"), ());
             }
+            sheet.show(i, f.w, f.h, f.scale);
             true
         })
     }
@@ -945,64 +966,5 @@ impl Press {
             let _: () = send(to.id(), sel!("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), (out.as_mut_ptr(), w * 4, all, 0usize));
             Some((out, (end - from) * 1e3))
         })
-    }
-}
-
-/// The view in the window that shows the pictures. It lets all input go through.
-pub struct Sheet(Obj);
-
-impl Sheet {
-    /// Call it in the main thread.
-    pub fn new(gpu: &Gpu) -> Option<Sheet> {
-        static KIND: OnceLock<usize> = OnceLock::new();
-        extern "C" fn yes(_: Id, _: Id) -> bool {
-            true
-        }
-        extern "C" fn no(_: Id, _: Id) -> bool {
-            false
-        }
-        extern "C" fn no_hit(_: Id, _: Id, _: Wide) -> Id {
-            NIL
-        }
-        extern "C" fn make_layer(_: Id, _: Id) -> Id {
-            unsafe { send(class(c"CAMetalLayer"), sel!("layer"), ()) }
-        }
-        let bools = c"B@:";
-        let kind = *KIND.get_or_init(|| unsafe {
-            let methods: [(&CStr, *const c_void, &CStr); 6] = [
-                (c"isFlipped", yes as *const c_void, bools),
-                (c"wantsUpdateLayer", yes as *const c_void, bools),
-                (c"isAccessibilityElement", no as *const c_void, bools),
-                (c"acceptsFirstResponder", no as *const c_void, bools),
-                (c"hitTest:", no_hit as *const c_void, c"@@:{CGPoint=dd}"),
-                (c"makeBackingLayer", make_layer as *const c_void, c"@@:"),
-            ];
-            make_class(c"LongboxSheet", c"NSView", &methods) as usize
-        }) as Id;
-        pool(|| unsafe {
-            let view: Id = send(kind, sel!("alloc"), ());
-            let view = Obj::own(send(view, sel!("initWithFrame:"), (Frame4 { x: 0.0, y: 0.0, w: 100.0, h: 100.0 },)))?;
-            set(view.id(), sel!("setWantsLayer:"), true);
-            // AppKit never draws into it, and it keeps its picture at the upper left while the size
-            // changes.
-            set(view.id(), sel!("setLayerContentsRedrawPolicy:"), 0isize);
-            set(view.id(), sel!("setLayerContentsPlacement:"), 11isize);
-            let layer: Id = send(view.id(), sel!("layer"), ());
-            set(layer, sel!("setDevice:"), gpu.device.id());
-            set(layer, sel!("setPixelFormat:"), BGRA);
-            set(layer, sel!("setOpaque:"), false);
-            let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            set(layer, sel!("setColorspace:"), space);
-            CGColorSpaceRelease(space);
-            Some(Sheet(view))
-        })
-    }
-
-    pub fn view(&self) -> Id {
-        self.0.id()
-    }
-
-    fn layer(&self) -> Id {
-        unsafe { send(self.0.id(), sel!("layer"), ()) }
     }
 }

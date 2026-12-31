@@ -359,7 +359,7 @@ fragment float4 mark_f(Out in [[stage_in]], constant Mark &k [[buffer(1)]]) {
 
 struct Table {
     float4 view;   // the size of the picture, the pixels of a point, the lower edge of the toolbar
-    float4 look;   // how much it hides the shelf
+    float4 look;   // how much it hides the shelf, the lower edge of the toolbar as it is now
 };
 
 fragment float4 table_f(Out in [[stage_in]], constant Table &t [[buffer(0)]], texture2d<float> linen [[texture(0)]]) {
@@ -375,9 +375,33 @@ fragment float4 table_f(Out in [[stage_in]], constant Table &t [[buffer(0)]], te
 
 // The toolbar is above all that lies flat.
 fragment float4 veil_f(Out in [[stage_in]], constant Table &t [[buffer(0)]]) {
-    float y = (in.pos.y - t.view.w) / t.view.z;
+    float y = (in.pos.y - t.look.y) / t.view.z;
     float a = y < 0.0 ? 0.0 : 0.50 * exp(-y / 3.2) + 0.20 * exp(-y / 11.0);
     return float4(0.0, 0.0, 0.0, a * smoothstep(34.0, 18.0, y));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A long rounded shape in one colour: the knob beside the shelves, and the place of a button
+
+struct Pill {
+    float4 rect;    // the place and the size
+    float4 colour;  // with its opacity in it
+    float4 look;    // how soft its edge is, or 0
+};
+
+vertex Out pill_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], constant Pill &t [[buffer(1)]]) {
+    Out o;
+    float r = t.look.x * 2.0 + 1.0;
+    o.m = t.rect.xy - r + float2(i & 1, i >> 1) * (t.rect.zw + r * 2.0);
+    o.q = 0.0;
+    o.pos = on_screen(o.m, view.xy);
+    return o;
+}
+
+fragment float4 pill_f(Out in [[stage_in]], constant Pill &t [[buffer(1)]]) {
+    float d = box(in.m, t.rect.xy, t.rect.xy + t.rect.zw, min(t.rect.z, t.rect.w) * 0.5);
+    float a = t.look.x > 0.0 ? 1.0 - smoothstep(-t.look.x, t.look.x * 2.0, d) : cover_of(d);
+    return t.colour * a;
 }
 
 // ---------------------------------------------------------------------------------------------
