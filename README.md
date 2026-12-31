@@ -8,7 +8,22 @@ Longbox reads CBZ, CBR, CB7 and CBT files. It opens them where they are, and it 
 
 ## Install
 
-You need a Mac with Apple silicon, macOS 14 or later, and [Rust](https://rustup.rs).
+**[Download Longbox](https://github.com/omerguel/longbox/releases/latest/download/Longbox.zip)**, open the zip file, and move the app to your Applications folder. Then open it and drop a folder with comics on the window.
+
+You need a Mac with Apple silicon and macOS 14 or later.
+
+> [!NOTE]
+> macOS shows a warning the first time, because the app is not notarized by Apple. To open it:
+>
+> 1. Close the warning.
+> 2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+> 3. Click **Open Anyway**, and confirm.
+>
+> You do this only once. [Apple explains the warning here](https://support.apple.com/en-us/102445).
+
+### Build it yourself
+
+An app that you build on your own Mac shows no warning. You need [Rust](https://rustup.rs).
 
 ```sh
 cargo install instant-coffee
@@ -18,7 +33,7 @@ coffee build --release
 cp -R target/release/Longbox.app /Applications/
 ```
 
-The build takes about a minute. Then open Longbox and drop a folder with comics on the window.
+The build takes about a minute.
 
 ## The shelf
 
@@ -74,3 +89,7 @@ Made with Coffee: <https://instant.coffee>
 ## Pictures
 
 The comics in the pictures are in the public domain. The scans are from the Internet Archive: [Captain Science](https://archive.org/details/captain-science-1-images) (1950), [Lars of Mars](https://archive.org/details/LarsOfMars011) (1951), [Space Busters](https://archive.org/details/space-busters-no.-1-spring-1952) (1952) and [Little Nemo](https://archive.org/details/LittleNemo1905-14FromWinsorMccayAsCbz) (1905).
+
+## License
+
+Longbox has the [MIT license](LICENSE). Coffee has [its own license](https://github.com/Cafekery/Coffee/blob/main/LICENSE).

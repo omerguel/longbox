@@ -2,6 +2,9 @@
 name = "longbox"
 version = "0.2.0"
 edition = "2024"
+description = "A comic reader for the Mac"
+license = "MIT"
+repository = "https://github.com/omerguel/longbox"
 
 [dependencies]
 instant-coffee = "0.1.2"
