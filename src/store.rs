@@ -157,7 +157,9 @@ impl Store {
     pub fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         for p in paths {
             self.hidden.retain(|h| !h.starts_with(&p));
-            if !self.sources.contains(&p) {
+            // What lies in a folder of the library is there already.
+            if !self.sources.iter().any(|s| p.starts_with(s)) {
+                self.sources.retain(|s| !s.starts_with(&p));
                 self.sources.push(p);
             }
         }
@@ -241,8 +243,10 @@ mod tests {
         s.records.insert("/b/y.cbz".into(), Record { page: 4, part: 0.25, read: true, marks: [2, 9].into(), back: true });
         s.save(&dir).unwrap();
         assert_eq!(Store::load(&dir), s);
-        s.add(["/b".into()]);
-        assert!(s.hidden.is_empty());
+        s.add(["/b/x.cbz".into()]);
+        assert!(s.hidden.is_empty() && s.sources.len() == 2);
+        s.add(["/".into()]);
+        assert_eq!(s.sources, [Path::new("/")]);
         std::fs::write(dir.join("library.json"), "{oops").unwrap();
         assert_eq!(Store::load(&dir), Store::default());
         assert!(dir.join("library.damaged.json").exists());
