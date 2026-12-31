@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The height of a cover on the disk, in pixels.
-const HIGH: u32 = 720;
+const HIGH: u32 = 1080;
 /// How many covers stay on the disk.
-const MOST: usize = 3000;
-const MAGIC: &[u8; 4] = b"LBX1";
+const MOST: usize = 1500;
+const MAGIC: &[u8; 4] = b"LBX2";
 
 /// A cover, ready to show.
 #[derive(Clone, Debug, Default)]

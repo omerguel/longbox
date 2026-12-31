@@ -13,7 +13,7 @@ use crate::press::{Frame, Gpu, Pill, Press, Stage, Tag};
 use crate::reader::{Pic, Place, Read, Reader, Stand, Ways};
 use crate::sel;
 use crate::sheet::Sheet;
-use crate::shelf::{About, Shelves};
+use crate::shelf::{About, Pile, Shelves};
 use crate::store::{self, Comic, Record, Store};
 use crate::strip::{SMALL, Scrub, Strip};
 use coffee::*;
@@ -37,6 +37,9 @@ pub struct App {
     pub comics: Vec<Comic>,
     titles: HashMap<PathBuf, String>,
     pub query: String,
+    /// The series whose pile is open, and how far the shelves had rolled before.
+    pub pile: Option<String>,
+    rolled: f32,
     /// Whether the folders have been read.
     pub scanned: bool,
     pub shelves: Shelves,
@@ -128,6 +131,8 @@ impl App {
             comics: store::sorted(store.shelf.iter().cloned()),
             titles: HashMap::new(),
             query: String::new(),
+            pile: None,
+            rolled: 0.0,
             scanned: false,
             shelves: Shelves::new(store.high),
             reader: Reader::default(),
@@ -209,22 +214,85 @@ impl App {
         self.titles = self.comics.iter().map(|c| (c.path.clone(), c.title.clone())).collect();
     }
 
+    /// Puts the comics on the shelf that the user wants to see. The comics of a series lie on one pile, until
+    /// somebody opens it or searches.
     fn filter(&mut self) {
+        self.show(None);
+    }
+
+    /// The same, and the shelves go to `roll`.
+    fn show(&mut self, roll: Option<f32>) {
         let words: Vec<String> = self.query.to_lowercase().split_whitespace().map(String::from).collect();
-        let fits = |c: &&Comic| {
-            let title = c.title.to_lowercase();
-            words.iter().all(|w| title.contains(w.as_str()))
-        };
-        let order: Vec<PathBuf> = self.comics.iter().filter(fits).map(|c| c.path.clone()).collect();
-        if order != self.shelves.order() {
-            self.shelves.arrange(order);
+        let now = store::now();
+        let mut groups: Vec<(String, Vec<&Comic>)> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for c in &self.comics {
+            let name = store::series(&c.title);
+            let i = *at.entry(name.to_lowercase()).or_insert_with(|| {
+                groups.push((name.to_string(), Vec::new()));
+                groups.len() - 1
+            });
+            groups[i].1.push(c);
         }
+        // A pile can lose its comics.
+        self.pile = self.pile.take().filter(|p| groups.iter().any(|(name, all)| name == p && all.len() > 1));
+        let (mut order, mut piles) = (Vec::new(), Vec::new());
+        let paths = |all: &[&Comic]| all.iter().map(|c| c.path.clone()).collect::<Vec<_>>();
+        let mut many = self.comics.len();
+        if !words.is_empty() {
+            let fits = |c: &Comic| {
+                let title = c.title.to_lowercase();
+                words.iter().all(|w| title.contains(w.as_str()))
+            };
+            order = self.comics.iter().filter(|c| fits(c)).map(|c| c.path.clone()).collect();
+        } else if let Some((_, all)) = self.pile.as_ref().and_then(|p| groups.iter().find(|g| g.0 == *p)) {
+            order = paths(all);
+            many = order.len();
+        } else if self.store.loose {
+            order = paths(&self.comics.iter().collect::<Vec<_>>());
+        } else {
+            for (name, all) in &groups {
+                let of = |c: &&&Comic| self.store.records.get(&c.path);
+                // On top is the one that somebody reads, or the next one to read.
+                let front = all.iter().find(|c| of(c).is_some_and(Record::is_started)).or(all.iter().find(|c| of(c).is_none_or(|r| !r.read))).unwrap_or(&all[0]);
+                order.push(front.path.clone());
+                if all.len() > 1 {
+                    let new = all.iter().any(|c| self.store.is_new(&c.path, now));
+                    piles.push(Pile { name: name.clone(), front: front.path.clone(), all: paths(all), new });
+                }
+            }
+            many = order.len();
+        }
+        let same = order == self.shelves.order() && piles.iter().all(|p| self.shelves.pile(&p.front) == Some(p)) && piles.len() == self.shelves.piles();
+        if !same || roll.is_some() {
+            self.shelves.arrange(order, piles, many, roll);
+        }
+    }
+
+    /// Takes the comics of a pile apart on the shelf.
+    pub fn open_pile(&mut self, name: String) {
+        (self.pile, self.rolled) = (Some(name), self.shelves.roll.at);
+        self.shelves.press = None;
+        self.query.clear();
+        self.show(Some(0.0));
+    }
+
+    /// Puts them on their pile again. False when none is open.
+    fn leave_pile(&mut self) -> bool {
+        if self.pile.take().is_none() {
+            return false;
+        }
+        self.query.clear();
+        self.show(Some(self.rolled));
+        true
     }
 
     pub fn set_query(&mut self, query: String) {
         if self.query != query {
+            let began = self.query.is_empty() != query.is_empty();
             self.query = query;
-            self.filter();
+            // The first letter takes the piles apart, so all covers start from the top.
+            if began { self.show(Some(0.0)) } else { self.filter() }
             self.shelves.roll.go(0.0);
         }
     }
@@ -242,7 +310,15 @@ impl App {
 
     pub fn open_chosen(&mut self, cx: &mut Cx) {
         if let Some(path) = self.shelves.order().get(self.shelves.keys.unwrap_or(0)).cloned() {
-            self.open(path, cx);
+            self.take(path, cx);
+        }
+    }
+
+    /// Opens what stands at the place of this comic: its pile, or the comic.
+    fn take(&mut self, path: PathBuf, cx: &mut Cx) {
+        match self.shelves.pile(&path).map(|p| p.name.clone()) {
+            Some(name) => self.open_pile(name),
+            None => self.open(path, cx),
         }
     }
 
@@ -251,6 +327,9 @@ impl App {
     }
 
     fn menu(&mut self, path: PathBuf, cx: &mut Cx) {
+        if let Some(name) = self.shelves.pile(&path).map(|p| p.name.clone()) {
+            return cx.context_menu(Menu::new("").action("Open", move |this: &mut App, _, _| this.open_pile(name.clone())));
+        }
         let read = self.store.records.get(&path).is_some_and(|r| r.read);
         let (a, b, c, d) = (path.clone(), path.clone(), path.clone(), path);
         cx.context_menu(
@@ -259,6 +338,7 @@ impl App {
                 .action(if read { "Mark as Unread" } else { "Mark as Read" }, move |this: &mut App, _, cx| {
                     let r = this.store.records.entry(b.clone()).or_default();
                     (r.read, r.page, r.part) = (!read, 0, 0.0);
+                    this.filter();
                     this.changed(cx);
                 })
                 .separator()
@@ -390,7 +470,9 @@ impl App {
 
     /// The comic after the open one on the shelf.
     fn next_comic(&mut self, cx: &mut Cx) {
-        let next = self.shelves.place_of(&self.reader.path).and_then(|n| self.shelves.order().get(n + 1)).cloned();
+        // In a search it is the next one there. Else a pile can be closed, but its comics have an order.
+        let all: Vec<&PathBuf> = if self.query.is_empty() { self.comics.iter().map(|c| &c.path).collect() } else { self.shelves.order().iter().collect() };
+        let next = all.iter().position(|p| **p == self.reader.path).and_then(|n| all.get(n + 1)).map(|p| p.to_path_buf());
         if let Some(path) = next.filter(|_| self.reader.is_open()) {
             self.follow(path, cx);
         }
@@ -406,6 +488,8 @@ impl App {
             // Somebody has opened it, so it is not new any more.
             self.put_record(Record { marks: self.reader.marks.clone(), back: self.reader.backwards, ..Record::default() }, cx);
         }
+        // The front of a pile can be another one now.
+        self.filter();
         if self.shelves.home(&path).is_none()
             && let Some(n) = self.shelves.place_of(&path)
         {
@@ -421,6 +505,15 @@ impl App {
         self.wants_bar = false;
         self.fit_menus(cx);
         cx.blur();
+    }
+
+    /// Closes the book, or the pile when no book is open.
+    fn leave(&mut self, cx: &mut Cx) {
+        if self.reader.is_open() {
+            self.close(cx);
+        } else {
+            self.leave_pile();
+        }
     }
 
     /// The way back: from the zoom to the whole book, from the panels to the pages, and then to the
@@ -608,7 +701,7 @@ impl App {
             Key::Whole => self.whole(cx),
             Key::Nearer => self.near(true, cx),
             Key::Add => self.pick(cx),
-            Key::Library => self.close(cx),
+            Key::Library => self.leave(cx),
             Key::One => self.set_single(true, cx),
             Key::Two => self.set_single(false, cx),
             Key::Panels => self.flip_panels(cx),
@@ -713,6 +806,9 @@ impl App {
         }
         let chosen = self.shelves.keys.and_then(|n| self.shelves.order().get(n));
         if let Some(path) = self.shelves.press.as_ref().or(self.shelves.hot()).or(chosen) {
+            if let Some(p) = self.shelves.pile(path) {
+                return Display { title: format!("{}, {}", p.name, comics(p.all.len())), ..Display::default() };
+            }
             let record = self.store.records.get(path).filter(|r| r.is_started());
             let pages = self.shelves.covers.get(path).and_then(|c| c.as_ref()).map_or(0, |c| c.pages);
             return Display {
@@ -723,11 +819,12 @@ impl App {
                 ..Display::default()
             };
         }
-        let title = match self.shelves.order().len() {
-            0 if !self.query.is_empty() => "Not found".into(),
-            0 => "Longbox".into(),
-            1 => "1 comic".into(),
-            n => format!("{n} comics"),
+        let count = if self.query.is_empty() && self.pile.is_none() { self.comics.len() } else { self.shelves.order().len() };
+        let title = match (&self.pile, count) {
+            (Some(name), n) if self.query.is_empty() => format!("{name}, {}", comics(n)),
+            (_, 0) if !self.query.is_empty() => "Not found".into(),
+            (_, 0) => "Longbox".into(),
+            (_, n) => comics(n),
         };
         Display { title, ..Display::default() }
     }
@@ -739,7 +836,7 @@ impl App {
     fn read_early(&mut self, w: f32, h: f32, scale: f32) {
         let Some(gpu) = self.gpu.clone() else { return };
         self.shelves.resize(w, h, TOOLBAR, scale);
-        let jobs: Vec<PathBuf> = self.shelves.order()[self.shelves.visible(1)].to_vec();
+        let jobs: Vec<PathBuf> = self.shelves.shown(1).into_iter().cloned().collect();
         let (jobs, high) = (Arc::new(Mutex::new(jobs.into_iter())), self.cover_high(scale) * 1.25);
         let (give, take) = channel();
         for _ in 0..COVERS {
@@ -770,7 +867,7 @@ impl App {
 
     /// The height in pixels that a cover needs now.
     fn cover_high(&self, scale: f32) -> f32 {
-        (self.shelves.want * scale).min(720.0)
+        (self.shelves.want * scale).min(1080.0)
     }
 
     /// Reads the covers that show and some shelves around them, the ones that show first.
@@ -780,11 +877,11 @@ impl App {
         }
         self.shelves.forget(KEEP);
         let need = self.cover_high(self.scale);
-        for n in self.shelves.visible(0).chain(self.shelves.visible(2)) {
+        let wanted: Vec<PathBuf> = [0, 2].into_iter().flat_map(|more| self.shelves.shown(more)).cloned().collect();
+        for path in &wanted {
             if self.loading.len() >= COVERS {
                 return;
             }
-            let path = &self.shelves.order()[n];
             let small = |c: &Cover| c.texture.as_ref().is_some_and(|t| (t.h as f32) < need * 0.85);
             if self.loading.contains(path) || self.shelves.covers.get(path).is_some_and(|c| !c.as_ref().is_some_and(small)) {
                 continue;
@@ -1037,7 +1134,7 @@ impl App {
                     .top(p.y - TOOLBAR)
                     .w(p.w)
                     .h(p.h)
-                    .label(self.title_of(path))
+                    .label(self.shelves.pile(path).map_or_else(|| self.title_of(path), |p| p.name.clone()))
                     .ax_selected(self.shelves.keys == Some(n))
                     .on_drag(move |this: &mut App, e, cx| {
                         this.shelves.pointer = Some((e.window_pos.x, e.window_pos.y));
@@ -1045,13 +1142,15 @@ impl App {
                             Phase::Began => {
                                 this.shelves.press = Some(a.clone());
                                 this.shelves.keys = None;
-                                this.touch(&a);
+                                if this.shelves.pile(&a).is_none() {
+                                    this.touch(&a);
+                                }
                             }
                             Phase::Ended => {
                                 let on = this.shelves.at(e.window_pos.x, e.window_pos.y) == Some(&a);
                                 if this.shelves.press.take().is_some() && on {
                                     this.acted = this.now;
-                                    this.open(a.clone(), cx);
+                                    this.take(a.clone(), cx);
                                 } else {
                                     this.reader.untouch();
                                 }
@@ -1061,7 +1160,7 @@ impl App {
                     })
                     .on_click(move |this: &mut App, _, cx| {
                         if this.now - this.acted > 0.1 {
-                            this.open(b.clone(), cx);
+                            this.take(b.clone(), cx);
                         }
                     })
                     .on_right_click(move |this: &mut App, _, cx| this.menu(c.clone(), cx)),
@@ -1235,6 +1334,10 @@ fn about(store: &Store, path: &Path, now: u64) -> About {
     About { new: store.is_new(path, now), started: r.is_some_and(Record::is_started), back: r.is_some_and(|r| r.back) }
 }
 
+fn comics(n: usize) -> String {
+    if n == 1 { "1 comic".into() } else { format!("{n} comics") }
+}
+
 /// The words at the two ends of the track. From right to left, a comic starts at the right end.
 fn ends(here: String, count: usize, back: bool) -> [String; 2] {
     let count = if count > 0 { count.to_string() } else { String::new() };
@@ -1352,8 +1455,13 @@ impl View for App {
                 if this.reader.is_open() && !e.repeat {
                     this.back(cx);
                 } else if !this.reader.is_open() {
+                    // First the search goes, then the pile closes.
+                    let searches = !this.query.is_empty();
                     this.shelves.keys = None;
                     this.set_query(String::new());
+                    if !searches && !e.repeat {
+                        this.leave_pile();
+                    }
                 }
             })
             .on_any_key(|this: &mut App, e, cx| {
@@ -1451,6 +1559,15 @@ fn menus(app: &Entity<App>, _cx: &mut Cx) -> Vec<Menu> {
             .checked(app, |a: &App| a.reader.is_open() && a.reader.backwards)
             .enabled(app, reading)
             .separator()
+            .item("Group by Series", "cmd-5", app, |this: &mut App, _, cx| {
+                this.store.loose = !this.store.loose;
+                this.pile = None;
+                this.show(Some(0.0));
+                this.changed(cx);
+            })
+            .checked(app, |a: &App| !a.store.loose)
+            .enabled(app, library)
+            .separator()
             .item("Zoom In", "cmd-+", app, |this: &mut App, _, cx| this.near(true, cx))
             .item("Zoom Out", "cmd--", app, |this: &mut App, _, cx| this.near(false, cx))
             .item("Actual Size", "cmd-0", app, |this: &mut App, _, cx| this.whole(cx))
@@ -1476,8 +1593,8 @@ fn menus(app: &Entity<App>, _cx: &mut Cx) -> Vec<Menu> {
             .separator()
             .item("Next Comic", "cmd-]", app, |this: &mut App, _, cx| this.next_comic(cx))
             .enabled(app, reading)
-            .item("Library", "cmd-l", app, |this: &mut App, _, cx| this.close(cx))
-            .enabled(app, reading),
+            .item("Library", "cmd-l", app, |this: &mut App, _, cx| this.leave(cx))
+            .enabled(app, |a: &App| a.reader.is_open() || a.pile.is_some()),
         Menu::window(),
     ]
 }

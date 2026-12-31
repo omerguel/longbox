@@ -401,14 +401,21 @@ impl App {
         let (start, end) = ([5.0, 0.0, 0.0, 5.0], [0.0, 5.0, 5.0, 0.0]);
         let mut all = stack().absolute().left(0).right(0).top(0).h(TOOLBAR).when(plate > 0.0, |n| n.top(plate));
         let y = (TOOLBAR - KEY) / 2.0;
-        if gone > 0.0 {
+        // An open pile and an open book have the same way back.
+        let piled = self.motions.to("piled", if self.pile.is_some() { 1.0 } else { 0.0 }, 18.0).clamp(0.0, 1.0);
+        let (adds, backs) = (gone * smoothstep(0.55, 0.0, piled), come.max(gone * smoothstep(0.45, 1.0, piled)));
+        if adds > 0.0 {
             let add = self.key(Key::Add, "Add Comics", 40.0, round, false);
-            all = all.child(group(add, gone, -10.0).absolute().left(left).top(y));
+            all = all.child(group(add, adds, -10.0).absolute().left(left).top(y));
+        }
+        if backs > 0.0 {
+            let back = self.key(Key::Library, "Library", 40.0, round, false);
+            all = all.child(group(back, backs, -10.0).absolute().left(left).top(y));
+        }
+        if gone > 0.0 {
             all = all.child(group(self.search(), gone, 10.0).absolute().right(18).top(y));
         }
         if come > 0.0 {
-            let back = self.key(Key::Library, "Library", 40.0, round, false);
-            all = all.child(group(back, come, -10.0).absolute().left(left).top(y));
             let (one, panels) = (self.reader.single, self.reader.view.on);
             let ways = row()
                 .child(self.key(Key::One, "Single Page", 36.0, start, one && !panels))
@@ -427,7 +434,8 @@ impl App {
         all = all.child(zoom.absolute().left(zoom_at).top(y));
         // The display lies in the middle, or where the keys leave room for it.
         let (from, to) = (zoom_at + 100.0 + 18.0, wide - lerp(238.0, 194.0, smoothstep(0.0, 1.0, at)));
-        let w = (wide * 0.38).clamp(250.0, 470.0).min(to - from).round();
+        // An open book has a longer one, so a hand finds the pages of a long comic.
+        let w = (wide * 0.38).clamp(250.0, lerp(470.0, 860.0, smoothstep(0.0, 1.0, at))).min(to - from).round();
         all = all.child(self.lcd(w).absolute().left(((wide - w) / 2.0).max(from).round()).top((TOOLBAR - LCD) / 2.0 - 1.0));
         stack()
             .absolute()

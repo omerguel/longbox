@@ -297,6 +297,8 @@ pub struct Card {
     /// The strength of the fold at its left side, and the thickness of its pages.
     pub fold: f32,
     pub thick: f32,
+    /// How far it leans to the side in a pile, in radians.
+    pub spin: f32,
     pub shadow: f32,
     /// The pointer on it, how much its gloss follows that, and the blue ring around it.
     pub pointer: [f32; 2],
@@ -325,6 +327,7 @@ impl Default for Card {
             radius: 1.5,
             fold: 0.3,
             thick: 0.0,
+            spin: 0.0,
             shadow: 1.0,
             pointer: [0.5; 2],
             follow: 0.0,
@@ -462,6 +465,7 @@ impl Card {
         out.extend(rgb(self.paper));
         out.push(if self.picture.is_some() { self.mix } else { 0.0 });
         out.extend([scale, self.light, if self.flat { 1.0 } else { 0.0 }, if self.back { 1.0 } else { 0.0 }]);
+        out.extend([self.spin, 0.0, 0.0, 0.0]);
         out
     }
 }
@@ -510,7 +514,6 @@ pub struct Press {
     /// The triangles of the net of a leaf.
     net: Obj,
     wood: Texture,
-    linen: Texture,
     word: Option<Texture>,
     /// The textures with more samples to draw into, for one size of the window.
     targets: Option<(u32, u32, Obj, Obj)>,
@@ -580,7 +583,6 @@ impl Press {
                     behind: gpu.depth(true, false)?,
                     net: gpu.net()?,
                     wood: gpu.bake(all, "wood_f", 2048, 1024)?,
-                    linen: gpu.bake(all, "linen_f", 1024, 1024)?,
                     word: word("NEW", "HelveticaNeue-Bold", 88.0, 5.0).and_then(|(px, s)| gpu.keep(&px, s.w, s.h)),
                     targets: None,
                     gpu: gpu.clone(),
@@ -842,7 +844,7 @@ impl Press {
         if f.table > 0.0 {
             pen.numbers(&table, 0);
             pen.program(&self.table);
-            pen.picture(Some(&self.linen), 0);
+            pen.picture(Some(&self.wood), 0);
             pen.plane();
         }
         if f.book.is_some() {

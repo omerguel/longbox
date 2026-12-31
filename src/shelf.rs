@@ -1,7 +1,7 @@
 //! The library: covers that stand on walnut shelves. This knows where each one is and how it moves.
 
 use crate::covers::Cover;
-use crate::motion::{Roll, Spring, smoothstep};
+use crate::motion::{Roll, Spring, lerp, smoothstep};
 use crate::press::{self, Card, Tag};
 use crate::reader::Place;
 use crate::store::{HIGH, LOW_MOST};
@@ -21,6 +21,13 @@ const STAND: f32 = 4.0;
 /// How many shelves a window shows, when the user has not chosen a size, and the covers for that.
 const ROWS: f32 = 3.0;
 const FITS: (f32, f32) = (190.0, 400.0);
+/// With only a few things on the shelf, they can be larger.
+const FEW: f32 = 520.0;
+/// How many covers show behind the front of a pile. Each one leans a little more to the side, in radians,
+/// and still more when the pointer is there. How far each one comes out at its foot.
+const BEHIND: usize = 4;
+const LEANS: (f32, f32) = (0.030, 0.058);
+const FOOT: f32 = 3.0;
 /// The width of a usual comic for the height 1.
 const PAPERBACK: f32 = 0.652;
 /// How fast covers go to a new place, come and go, answer the pointer and answer a press.
@@ -43,20 +50,46 @@ pub struct About {
     pub back: bool,
 }
 
+/// The comics of a series, one behind the other.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pile {
+    pub name: String,
+    /// The one whose cover shows, and all of them in their order.
+    pub front: PathBuf,
+    pub all: Vec<PathBuf>,
+    /// Whether one of them is new.
+    pub new: bool,
+}
+
+impl Pile {
+    /// The comics that show behind the front: the ones that come after it.
+    fn behind(&self) -> impl Iterator<Item = &PathBuf> {
+        let at = self.all.iter().position(|p| *p == self.front).unwrap_or(0);
+        (1..self.all.len()).map(move |i| &self.all[(at + i) % self.all.len()]).take(BEHIND)
+    }
+}
+
 /// What a cover does now.
 #[derive(Clone, Debug, Default)]
 struct Spot {
     /// Where it is in the order, and in which column and row.
     n: usize,
     cell: (usize, usize),
-    /// How far it still is from its place.
+    /// How far it still is from its place, how much larger it still is, and how fast it goes there.
     dx: Spring,
     dy: Spring,
+    extra: Spring,
+    pace: f32,
+    /// How deep it lies in a pile: 0 is the front. How far the pile is open below the pointer.
+    deep: Spring,
+    depth: f32,
+    fan: Spring,
     /// How much it is there, and how long it still waits to come.
     show: Spring,
     waits: f32,
-    /// Whether it goes away.
+    /// Whether it goes away, and whether it goes into a pile for that.
     leaves: bool,
+    gathers: bool,
     lean: Spring,
     turn: Spring,
     out: Spring,
@@ -82,8 +115,14 @@ pub struct Shelves {
     /// Whether the size of the covers goes with the window.
     pub fits: bool,
     pub roll: Roll,
-    /// The comics that show, in their order.
+    /// The comics that show, in their order. A pile has its front here.
     order: Vec<PathBuf>,
+    piles: HashMap<PathBuf, Pile>,
+    /// How many things there are without a search. The size of the covers goes with that.
+    many: usize,
+    /// How much larger the boards still are, and how far they still are from their place.
+    boards: Spring,
+    slide: Spring,
     spots: HashMap<PathBuf, Spot>,
     pub covers: HashMap<PathBuf, Option<Cover>>,
     /// Where the pointer is, when it is over the shelf.
@@ -118,6 +157,10 @@ impl Default for Shelves {
             fits: true,
             roll: Roll::default(),
             order: Vec::new(),
+            piles: HashMap::new(),
+            many: 0,
+            boards: Spring::default(),
+            slide: Spring::default(),
             spots: HashMap::new(),
             covers: HashMap::new(),
             pointer: None,
@@ -151,16 +194,22 @@ impl Shelves {
         (AIR + HIGH + STAND + FRONT) * self.k()
     }
 
-    /// The covers that fill this window: some shelves of them, but not less than four beside each other.
+    /// The covers that fill this window: three shelves of them, or two when that is enough. Not less than
+    /// four beside each other.
     fn fit(&self) -> f32 {
-        let high = self.view() / ROWS / (AIR + HIGH + STAND + FRONT);
         let wide = (self.w - SIDE * 2.0) / 4.0 / (HIGH * PAPERBACK + GAP);
-        (high.min(wide) * HIGH).clamp(FITS.0, FITS.1).round()
+        let size = |rows: f32, most: f32| ((self.view() / rows / (AIR + HIGH + STAND + FRONT)).min(wide) * HIGH).clamp(FITS.0, most).round();
+        let large = size(ROWS - 1.0, FEW);
+        if self.many > 0 && self.many <= self.columns_for(large) * 2 { large } else { size(ROWS, FITS.1) }
     }
 
     pub fn columns(&self) -> usize {
-        let slot = (HIGH * PAPERBACK + GAP) * self.k();
-        (((self.w - SIDE * 2.0 + GAP * self.k() * 0.5) / slot) as usize).max(1)
+        self.columns_for(self.high.at)
+    }
+
+    fn columns_for(&self, high: f32) -> usize {
+        let k = high / HIGH;
+        (((self.w - SIDE * 2.0 + GAP * k * 0.5) / ((HIGH * PAPERBACK + GAP) * k)) as usize).max(1)
     }
 
     fn slot(&self) -> f32 {
@@ -203,8 +252,35 @@ impl Shelves {
         Place { x: on(p.x), y: on(p.y), w: on(p.w), h: on(p.h) }
     }
 
-    /// Where the cover of a comic is in the window, when it shows there.
+    /// Where a cover is in the window now, on its way or at its place.
+    fn drawn(&self, path: &Path, s: &Spot) -> Place {
+        let moves = s.dx.at != 0.0 || s.dy.at != 0.0 || s.extra.at != 0.0 || s.show.at != 1.0 || s.deep.at != 0.0;
+        let p = self.place(path, s.cell);
+        let (w, h) = (p.w * (1.0 + s.extra.at), p.h * (1.0 + s.extra.at));
+        let foot = s.deep.at * FOOT * self.k();
+        self.seen(Place { x: p.x + (p.w - w) / 2.0 + s.dx.at + foot, y: p.y + p.h - h + s.dy.at, w, h }, moves)
+    }
+
+    pub fn piles(&self) -> usize {
+        self.piles.len()
+    }
+
+    /// The pile with this front.
+    pub fn pile(&self, front: &Path) -> Option<&Pile> {
+        self.piles.get(front)
+    }
+
+    /// The comic that shows for this one: itself, or the front of its pile.
+    fn face<'a>(&'a self, path: &'a Path) -> &'a Path {
+        if self.spots.get(path).is_some_and(|s| !s.leaves && s.depth == 0.0) {
+            return path;
+        }
+        self.piles.values().find(|p| p.all.iter().any(|c| c == path)).map_or(path, |p| &p.front)
+    }
+
+    /// Where the cover of a comic is in the window, when it shows there. One in a pile is at the front.
     pub fn home(&self, path: &Path) -> Option<Place> {
+        let path = self.face(path);
         let s = self.spots.get(path).filter(|s| !s.leaves)?;
         let p = self.seen(self.place(path, s.cell), false);
         (p.y + p.h > self.top + 4.0 && p.y < self.h - 4.0).then_some(p)
@@ -229,8 +305,9 @@ impl Shelves {
         }
         let path = self.order.get(row as usize * self.columns() + column as usize)?;
         let p = self.seen(self.place(path, (column as usize, row as usize)), false);
-        // The space near a cover belongs to it too.
-        ((p.x - 4.0..p.x + p.w + 6.0).contains(&x) && (p.y - 4.0..p.y + p.h + STAND * self.k() + 2.0).contains(&y)).then_some(path)
+        // The space near a cover belongs to it too, and so does the rest of its pile.
+        let more = if self.piles.contains_key(path) { p.h * LEANS.0 * BEHIND as f32 } else { 6.0 };
+        ((p.x - 4.0..p.x + p.w + more).contains(&x) && (p.y - 4.0..p.y + p.h + STAND * self.k() + 2.0).contains(&y)).then_some(path)
     }
 
     /// The comic under the pointer, when the shelf does not roll.
@@ -271,35 +348,95 @@ impl Shelves {
         }
     }
 
-    /// Puts other comics on the shelves, or the same ones in another order.
-    pub fn arrange(&mut self, order: Vec<PathBuf>) {
-        let new: HashSet<&PathBuf> = order.iter().collect();
-        for (p, s) in &mut self.spots {
-            s.leaves = !new.contains(p);
+    /// Puts other comics on the shelves, or the same ones in another order. `many` is how many things there
+    /// are without a search. The shelves go to `roll`, when that is given. What the eye sees does not change
+    /// now: each cover glides from where it is, out of its pile or into it.
+    pub fn arrange(&mut self, order: Vec<PathBuf>, piles: Vec<Pile>, many: usize, roll: Option<f32>) {
+        let first = !self.filled || self.w <= 0.0;
+        // How everything looks before.
+        let was: HashMap<PathBuf, Place> = self.spots.iter().filter(|(_, s)| !s.leaves).map(|(p, s)| (p.clone(), self.drawn(p, s))).collect();
+        let (high, rolled) = (self.high.at, self.roll.at);
+        let old = std::mem::replace(&mut self.piles, piles.into_iter().map(|p| (p.front.clone(), p)).collect());
+        // Where a comic lies that shows only now: in the pile that opens.
+        let from: HashMap<&PathBuf, &PathBuf> = old.values().flat_map(|p| p.all.iter().map(|c| (c, &p.front))).collect();
+        let out_of = |path: &PathBuf| from.get(path).and_then(|front| was.get(*front)).copied();
+
+        self.many = many;
+        self.order = order;
+        self.keys = None;
+        if self.fits && self.w > 0.0 {
+            self.want = self.fit();
+            self.high = Spring::rest(self.want);
         }
-        let (mut come, first) = (0, !self.filled);
-        for (n, p) in order.iter().enumerate() {
-            let cell = self.cell(n);
-            let has = self.covers.get(p).is_some_and(|c| c.as_ref().is_some_and(|c| c.texture.is_some()));
-            let s = self.spots.entry(p.clone()).or_insert_with(|| {
-                come += 1;
-                let there = if first { 1.0 } else { 0.0 };
+        // The new places: the number of each thing, and how deep a comic lies there.
+        let mut new: HashMap<PathBuf, (usize, f32)> = HashMap::new();
+        for (n, front) in self.order.iter().enumerate() {
+            new.insert(front.clone(), (n, 0.0));
+            for (i, p) in self.piles.get(front).into_iter().flat_map(Pile::behind).enumerate() {
+                new.insert(p.clone(), (n, (i + 1) as f32));
+            }
+        }
+        let into: HashMap<&PathBuf, &PathBuf> = self.piles.values().flat_map(|p| p.all.iter().map(|c| (c, &p.front))).collect();
+        for (path, s) in &mut self.spots {
+            (s.leaves, s.gathers, s.pace) = (!new.contains_key(path), false, GO);
+            if s.leaves {
+                // It goes behind the last one of its pile, and then nobody sees it.
+                if let Some(&(n, _)) = into.get(path).and_then(|front| new.get(*front)) {
+                    (s.gathers, s.n, s.depth) = (true, n, BEHIND as f32);
+                }
+            }
+        }
+        for (path, &(n, depth)) in &new {
+            let has = self.covers.get(path).is_some_and(|c| c.as_ref().is_some_and(|c| c.texture.is_some()));
+            let piled = out_of(path);
+            let s = self.spots.entry(path.clone()).or_insert_with(|| {
+                let there = first || piled.is_some();
                 Spot {
-                    n,
-                    cell,
-                    show: Spring::rest(there),
-                    dy: Spring::rest(if first { 0.0 } else { -22.0 }),
-                    waits: if first { 0.0 } else { AFTER * (come - 1).min(WAITS) as f32 },
+                    show: Spring::rest(if there { 1.0 } else { 0.0 }),
+                    dy: Spring::rest(if there { 0.0 } else { -22.0 }),
+                    deep: Spring::rest(if piled.is_some() { BEHIND as f32 } else { depth }),
                     mix: Spring::rest(if has { 1.0 } else { 0.0 }),
+                    waits: if there { 0.0 } else { AFTER * n.min(WAITS) as f32 },
+                    pace: GO,
                     ..Spot::default()
                 }
             });
-            s.n = n;
+            (s.n, s.depth) = (n, depth);
+            // The ones that come out of a pile spread one after the other.
+            if piled.is_some() {
+                s.pace = GO * (1.1 - 0.4 * (n.min(24) as f32 / 24.0));
+            }
         }
-        self.filled |= !order.is_empty();
-        self.order = order;
-        self.keys = None;
-        self.settle();
+        let columns = self.columns();
+        self.spots.values_mut().filter(|s| !s.leaves || s.gathers).for_each(|s| s.cell = (s.n % columns, s.n / columns));
+        self.fit_roll();
+        if let Some(r) = roll {
+            self.roll.jump(r);
+        }
+        self.filled |= !self.order.is_empty();
+        if first || self.still {
+            return;
+        }
+        // From the old look to the new one.
+        let ways: Vec<(PathBuf, f32, f32, f32)> = self
+            .spots
+            .iter()
+            .filter_map(|(path, s)| {
+                let from = was.get(path).copied().or_else(|| out_of(path))?;
+                let to = self.place(path, s.cell);
+                let y = to.y + self.top - self.roll.at;
+                Some((path.clone(), from.x + from.w / 2.0 - to.x - to.w / 2.0, from.y + from.h - y - to.h, from.h / to.h - 1.0))
+            })
+            .collect();
+        // A long way is not worth a look.
+        let far = self.h * 1.2;
+        for (path, x, y, more) in ways {
+            let s = self.spots.get_mut(&path).unwrap();
+            (s.dx.at, s.dy.at, s.extra.at) = (x, y.clamp(-far, far), more);
+        }
+        self.boards.at = high * (1.0 + self.boards.at) / self.high.at - 1.0;
+        let row = self.row_high();
+        self.slide.at = (self.slide.at + self.roll.at - rolled) % row;
     }
 
     /// Gives each cover its cell. What the eye sees does not change now: the way to the new cell is in
@@ -310,7 +447,7 @@ impl Shelves {
         }
         let (slot, high) = (self.slot(), self.row_high());
         let columns = self.columns();
-        for s in self.spots.values_mut().filter(|s| !s.leaves) {
+        for s in self.spots.values_mut().filter(|s| !s.leaves || s.gathers) {
             let cell = (s.n % columns, s.n / columns);
             if cell != s.cell && !self.still {
                 s.dx.at += (s.cell.0 as f32 - cell.0 as f32) * slot;
@@ -321,9 +458,12 @@ impl Shelves {
             }
             s.cell = cell;
         }
-        let rows = self.order.len().div_ceil(columns);
-        let view = self.view();
-        self.roll.fit(rows as f32 * high + 6.0 - view, view);
+        self.fit_roll();
+    }
+
+    fn fit_roll(&mut self) {
+        let (rows, view) = (self.order.len().div_ceil(self.columns()), self.view());
+        self.roll.fit(rows as f32 * self.row_high() + 6.0 - view, view);
     }
 
     /// Makes the covers larger or smaller.
@@ -375,7 +515,18 @@ impl Shelves {
     }
 
     pub fn place_of(&self, path: &Path) -> Option<usize> {
+        let path = self.face(path);
         self.order.iter().position(|p| p == path)
+    }
+
+    /// The comics whose covers show, with `more` rows around them: first the ones in front. When the pointer
+    /// is on a pile, also the first ones that come out of it.
+    pub fn shown(&self, more: usize) -> Vec<&PathBuf> {
+        let fronts = || self.order[self.visible(more)].iter();
+        let mut out: Vec<&PathBuf> = fronts().collect();
+        out.extend(fronts().filter_map(|p| self.piles.get(p)).flat_map(Pile::behind));
+        out.extend(self.hot().and_then(|p| self.piles.get(p)).into_iter().flat_map(|p| p.all.iter().take(40)));
+        out
     }
 
     /// Takes a cover that a thread has read.
@@ -390,7 +541,7 @@ impl Shelves {
     pub fn forget(&mut self, most: usize) {
         if self.covers.len() > most {
             let near = self.visible(4);
-            let keep: HashSet<&PathBuf> = self.order[near].iter().chain(self.gone.iter().map(|g| &g.0)).collect();
+            let keep: HashSet<&PathBuf> = self.order[near].iter().chain(self.spots.keys()).chain(self.gone.iter().map(|g| &g.0)).collect();
             self.covers.retain(|p, _| keep.contains(p));
         }
     }
@@ -415,12 +566,14 @@ impl Shelves {
             self.settle();
             self.roll.jump(part * self.roll.most);
         }
+        moves |= go(&mut self.boards, 0.0, GO, 0.0004) | go(&mut self.slide, 0.0, GO, 0.05);
         moves |= go(&mut self.glow, if self.takes { 1.0 } else { 0.0 }, 16.0, 0.004);
 
         let hot = self.hot().filter(|_| !self.covered).cloned();
         let near = self.visible(1);
         let pointer = self.pointer.unwrap_or_default();
         let hot_at = hot.as_ref().and_then(|p| self.home(p));
+        let hot_n = hot.as_ref().and_then(|p| self.spots.get(p)).map(|s| s.n);
         for (path, s) in &mut self.spots {
             if s.waits > 0.0 && !s.leaves {
                 s.waits -= dt;
@@ -428,16 +581,23 @@ impl Shelves {
                 continue;
             }
             let far = !near.contains(&s.n) && !s.leaves;
-            if far && s.dy.at == 0.0 && s.show.at == 1.0 {
+            if far && s.dy.at == 0.0 && s.show.at == 1.0 && s.deep.at == s.depth {
                 continue;
             }
             let is_gone = self.gone.iter().any(|g| g.0 == *path);
             let is_hot = hot.as_ref() == Some(path) && !is_gone;
             let is_down = self.press.as_ref() == Some(path) && is_hot;
             let mut m = false;
-            m |= go(&mut s.dx, 0.0, GO, 0.05);
-            m |= go(&mut s.dy, 0.0, GO, 0.05);
-            m |= go(&mut s.show, if s.leaves { 0.0 } else { 1.0 }, if s.leaves { LEAVE } else { COME }, 0.004);
+            if !s.leaves || s.gathers {
+                m |= go(&mut s.dx, 0.0, s.pace, 0.05);
+                m |= go(&mut s.dy, 0.0, s.pace, 0.05);
+                m |= go(&mut s.extra, 0.0, s.pace, 0.0005);
+                m |= go(&mut s.deep, s.depth, s.pace, 0.002);
+            }
+            // One that goes into a pile stays until it is there.
+            let stays = !s.leaves || s.gathers && s.dx.at.abs() + s.dy.at.abs() > 14.0;
+            m |= go(&mut s.show, if stays { 1.0 } else { 0.0 }, if s.leaves { LEAVE } else { COME }, 0.004);
+            m |= go(&mut s.fan, if hot_n == Some(s.n) && !s.leaves { 1.0 } else { 0.0 }, 14.0, 0.002);
             // The cover comes out below the pointer and turns to it. A press puts it back.
             let (mut lean, mut turn, mut out) = (0.0, 0.0, 0.0);
             if let Some(p) = hot_at.filter(|_| is_hot && !is_down) {
@@ -459,8 +619,13 @@ impl Shelves {
             m |= go(&mut s.ring, if self.keys == Some(s.n) && !s.leaves { 1.0 } else { 0.0 }, 24.0, 0.004);
             let has = matches!(self.covers.get(path), Some(Some(c)) if c.texture.is_some());
             m |= go(&mut s.mix, if has { 1.0 } else { 0.0 }, 15.0, 0.004);
-            let a = about(path);
-            let there = !is_gone && !s.leaves;
+            let mut a = about(path);
+            if let Some(p) = self.piles.get(path) {
+                // There is one corner, so there is one sign.
+                (a.new, a.started) = (p.new, a.started && !p.new);
+            }
+            // Only the front of a pile has something at its corner.
+            let there = !is_gone && !s.leaves && s.depth == 0.0;
             // Both go away while the book comes to the table. The ribbon falls down when it is back.
             let (sash, ribbon) = (if a.new && there { 1.0 } else { 0.0 }, if a.started && there { 1.0 } else { 0.0 });
             if first {
@@ -482,13 +647,14 @@ impl Shelves {
         let (row, first) = (self.row_high(), self.top - self.roll.at);
         let near = self.visible(1);
         let mut all: Vec<(&PathBuf, &Spot)> = self.spots.iter().filter(|(_, s)| near.contains(&s.n) || s.dy.at != 0.0 || s.leaves).filter(|(_, s)| s.waits <= 0.0).collect();
-        // The ones that come out are above the others.
-        all.sort_by(|a, b| (a.1.out.at > 0.5).cmp(&(b.1.out.at > 0.5)).then(a.1.n.cmp(&b.1.n)));
+        // The ones that come out are above the others, and the front of a pile is above the rest of it. So the
+        // covers fly out from behind the front, and back to there.
+        let up = |s: &Spot| !s.leaves && (s.out.at > 0.5 || s.fan.at > 0.02);
+        let goes = |s: &Spot| s.leaves && !s.gathers;
+        all.sort_by(|a, b| up(a.1).cmp(&up(b.1)).then(goes(b.1).cmp(&goes(a.1))).then(b.1.deep.at.total_cmp(&a.1.deep.at)).then(b.1.n.cmp(&a.1.n)).then(b.0.cmp(a.0)));
         let mut cards = Vec::with_capacity(all.len());
         for (path, s) in all {
-            let moves = s.dx.at != 0.0 || s.dy.at != 0.0 || s.show.at != 1.0;
-            let p = self.place(path, s.cell);
-            let mut p = self.seen(Place { x: p.x + s.dx.at, y: p.y + s.dy.at, ..p }, moves);
+            let mut p = self.drawn(path, s);
             if p.y > self.h + 60.0 || p.y + p.h < self.top - 60.0 {
                 continue;
             }
@@ -514,12 +680,14 @@ impl Shelves {
                 tag: self.tag(path),
                 paper: cover.map_or(0xb9b2a6, |c| c.paper),
                 mix: s.mix.at.clamp(0.0, 1.0),
-                light: 1.0 + 0.006 * s.out.at,
+                light: (1.0 + 0.006 * s.out.at) * (1.0 - 0.06 * s.deep.at),
+                spin: s.deep.at * lerp(LEANS.0, LEANS.1, s.fan.at),
                 picture: cover.and_then(|c| c.texture.clone()),
                 ..Card::default()
             });
         }
-        press::Shelf { row: row * px, board: BOARD * self.k() * px, front: FRONT * self.k() * px, first: first * px, glow: self.glow.at.max(0.0), light: 1.0, cards }
+        let (row, first, k) = (row * (1.0 + self.boards.at), first + self.slide.at, self.k() * (1.0 + self.boards.at));
+        press::Shelf { row: row * px, board: BOARD * k * px, front: FRONT * k * px, first: first * px, glow: self.glow.at.max(0.0), light: 1.0, cards }
     }
 }
 
@@ -535,7 +703,7 @@ mod tests {
     fn shelves(n: usize) -> Shelves {
         let mut s = Shelves::new(Some(HIGH));
         s.resize(1180.0, 800.0, 62.0, 1.0);
-        s.arrange(paths(n));
+        s.arrange(paths(n), Vec::new(), n, None);
         s
     }
 
@@ -564,7 +732,7 @@ mod tests {
         assert!(p.cards.len() == 18 && p.cards.iter().all(|c| c.opacity == 1.0));
         // Each cover stands on its board, and on whole pixels.
         let foot = p.first + p.row - p.front - STAND;
-        assert!(p.cards[..6].iter().all(|c| (c.at[1] + c.at[3] - foot).abs() < 1.0 && c.at[0].fract() == 0.0));
+        assert!(p.cards[12..].iter().all(|c| (c.at[1] + c.at[3] - foot).abs() < 1.0 && c.at[0].fract() == 0.0));
     }
 
     #[test]
@@ -615,11 +783,11 @@ mod tests {
     fn a_search_lets_covers_go_and_brings_them_back() {
         let mut s = shelves(12);
         s.run(0.5);
-        s.arrange(paths(12).split_off(10));
+        s.arrange(paths(12).split_off(10), Vec::new(), 12, None);
         assert!(s.picture(|_| About::default()).cards.len() == 12 && s.home(Path::new("/c/0.cbz")).is_none());
         s.run(0.7);
         assert_eq!((s.spots.len(), s.picture(|_| About::default()).cards.len()), (2, 2));
-        s.arrange(paths(12));
+        s.arrange(paths(12), Vec::new(), 12, None);
         s.step(0.01, |_| About::default());
         // They come one after the other.
         let there = s.picture(|_| About::default()).cards.iter().filter(|c| c.opacity == 1.0).count();
@@ -692,7 +860,7 @@ mod tests {
     #[test]
     fn the_covers_fill_the_window_until_the_user_chooses_a_size() {
         let mut s = Shelves::new(None);
-        s.arrange(paths(26));
+        s.arrange(paths(26), Vec::new(), 26, None);
         s.resize(3440.0, 1400.0, 62.0, 1.0);
         assert!(s.high.at > 340.0 && s.columns() == 11 && s.visible(0) == (0..26));
         s.resize(1180.0, 800.0, 62.0, 1.0);
@@ -704,5 +872,40 @@ mod tests {
         s.fit_again();
         s.run(1.0);
         assert!(s.high.at > 340.0);
+    }
+
+    #[test]
+    fn a_pile_opens_and_closes_without_a_jump() {
+        let mut s = Shelves::new(None);
+        s.resize(3440.0, 1400.0, 62.0, 1.0);
+        let all = paths(26);
+        let pile = Pile { name: "A".into(), front: all[2].clone(), all: all[..25].to_vec(), new: true };
+        s.arrange(vec![all[2].clone(), all[25].clone()], vec![pile.clone()], 2, None);
+        s.run(1.0);
+        // Two things: large covers, and four covers behind the front.
+        assert!(s.want > 450.0 && s.spots.len() == 6 && s.shown(0).len() == 6);
+        let p = s.picture(|_| About::default());
+        assert!(p.cards.len() == 6 && p.cards[3].spin > 0.0 && p.cards[5].spin == 0.0 && p.cards[5].tag.new == 1.0);
+        // A comic in the pile is at its front.
+        let home = s.home(&all[2]).unwrap();
+        assert!(s.home(&all[20]) == Some(home) && s.place_of(&all[20]) == Some(0) && s.at(home.x + home.w + 20.0, home.y + 50.0) == Some(&all[2]));
+        // It opens: all covers start at the pile, with the size that they have there.
+        s.arrange(all[..25].to_vec(), Vec::new(), 25, Some(0.0));
+        assert!(s.want < 400.0);
+        let at = |s: &Shelves, i: usize| s.drawn(&all[i], &s.spots[&all[i]]);
+        for i in [0, 2, 24] {
+            let p = at(&s, i);
+            assert!((p.y + p.h - home.y - home.h).abs() < 1.0 && (p.h - home.h).abs() < 1.0 && (p.x - home.x).abs() < 40.0, "{i} {p:?} {home:?}");
+        }
+        s.run(2.0);
+        assert!(s.spots.len() == 25 && at(&s, 24) == s.home(&all[24]).unwrap());
+        // And it closes: the ones without a place in the pile stay until they are there.
+        let from = at(&s, 20);
+        s.arrange(vec![all[2].clone(), all[25].clone()], vec![pile], 2, None);
+        assert!((at(&s, 20).x + at(&s, 20).w / 2.0 - from.x - from.w / 2.0).abs() < 1.0);
+        s.run(0.05);
+        assert!(s.spots[&all[20]].show.at == 1.0);
+        s.run(2.0);
+        assert!(s.spots.len() == 6 && s.home(&all[2]) == Some(home));
     }
 }

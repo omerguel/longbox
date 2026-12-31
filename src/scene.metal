@@ -99,19 +99,6 @@ fragment float4 wood_f(Out in [[stage_in]]) {
     return float4(srgb(c), 1.0);
 }
 
-// Linen: threads that go over and under each other, each one a little thicker or thinner along its way.
-fragment float4 linen_f(Out in [[stage_in]]) {
-    float2 uv = in.m, n = 170.0;
-    float2 p = uv * n;
-    float2 cell = floor(p), f = fract(p) - 0.5;
-    float over = fmod(cell.x + cell.y, 2.0);
-    float along = noise(float2(uv.x * 20.0, cell.y), float2(20.0, n.y), 2.0), up = noise(float2(cell.x, uv.y * 20.0), float2(n.x, 20.0), 4.0);
-    float weft = (1.0 - f.y * f.y * 2.8) * (0.62 + 0.62 * along), warp = (1.0 - f.x * f.x * 2.8) * (0.62 + 0.62 * up);
-    float h = mix(weft, warp, over > 0.5 ? 0.80 : 0.20);
-    float v = 0.5 + (h - 0.70) * 0.95 + (clouds(uv, 5.0, 8.0) - 0.5) * 0.08;
-    return float4(float3(clamp(v, 0.0, 1.0)), 1.0);
-}
-
 // ---------------------------------------------------------------------------------------------
 // The shelf
 
@@ -200,17 +187,25 @@ struct Card {
     float4 uv;     // where its picture starts, and its scale
     float4 paper;  // the colour of its paper, and how much the picture shows
     float4 room;   // the pixels of a point, how dark it is, 1 for a flat page without gloss, 1 for a comic with its fold at the right side
+    float4 more;   // how far it leans to the right in a pile
 };
 
 // How far the shadow and the ring go.
 constant float REACH = 46.0;
+
+// A comic in a pile stands on its lower right corner.
+static float2 leaned(constant Card &c, float2 p) {
+    float2 foot = c.rect.xy + c.rect.zw, o = p - foot;
+    float s = sin(c.more.x), k = cos(c.more.x);
+    return foot + float2(o.x * k - o.y * s, o.x * s + o.y * k);
+}
 
 vertex Out shade_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], constant Card &c [[buffer(1)]]) {
     Out o;
     float r = REACH * c.room.x;
     o.m = c.rect.xy - r + float2(i & 1, i >> 1) * (c.rect.zw + r * 2.0);
     o.q = 0.0;
-    o.pos = on_screen(o.m, view.xy);
+    o.pos = on_screen(leaned(c, o.m), view.xy);
     return o;
 }
 
@@ -241,7 +236,9 @@ fragment float4 shade_f(Out in [[stage_in]], constant Card &c [[buffer(1)]]) {
 static float4 card_at(constant float4 &view, constant Card &c, float2 m) {
     // It stands on its foot and leans out there, and it turns around its middle.
     float eye = c.rect.w * 4.2;
-    float3 p = float3((m.x - c.rect.z * 0.5) * (c.room.w > 0.5 ? -1.0 : 1.0), m.y - c.rect.w, 0.0);
+    float2 q = float2((m.x - c.rect.z * 0.5) * (c.room.w > 0.5 ? -1.0 : 1.0), m.y);
+    q = leaned(c, c.rect.xy + float2(q.x + c.rect.z * 0.5, q.y)) - c.rect.xy;
+    float3 p = float3(q.x - c.rect.z * 0.5, q.y - c.rect.w, 0.0);
     p = float3(p.x, p.y * cos(c.pose.x), -p.y * sin(c.pose.x));
     p = float3(p.x * cos(c.pose.y) + p.z * sin(c.pose.y), p.y, p.z * cos(c.pose.y) - p.x * sin(c.pose.y));
     p.z += c.pose.z;
@@ -360,14 +357,23 @@ struct Table {
     float4 look;   // how much it hides the shelf, the lower edge of the toolbar as it is now
 };
 
-fragment float4 table_f(Out in [[stage_in]], constant Table &t [[buffer(0)]], texture2d<float> linen [[texture(0)]]) {
-    float2 at = in.pos.xy;
+fragment float4 table_f(Out in [[stage_in]], constant Table &t [[buffer(0)]], texture2d<float> wood [[texture(0)]]) {
+    float2 at = in.pos.xy, size = float2(2048.0, 1024.0);
     float px = t.view.z;
-    float v = linen.sample(tile_s, at / px * 2.0 / 1024.0, level(clamp(log2(2.0 / px), 0.0, 4.0))).r;
-    float2 p = float2(at.x / t.view.x, (at.y - t.view.w) / (t.view.y - t.view.w)) - float2(0.5, 0.40);
-    p.x *= min(t.view.x / t.view.y, 1.9) * 0.82;
-    float lamp = mix(1.30, 0.30, smoothstep(0.0, 1.02, length(p)));
-    float3 c = srgb(float3(0.232, 0.240, 0.256)) * (0.46 + 1.08 * v) * lamp;
+    // A desk of wide boards, with a lamp over the book. It is darker than the shelf, so the pages have the
+    // light, and its grain is calm.
+    float w = 236.0 * px, y = at.y - t.view.w + 96.0 * px, i = floor(y / w), f = y - i * w, r = hash(float2(i + 5.0, 31.0));
+    float3 grain = veneer(wood, float2(at.x / px * 1.55 + r * 1700.0, f / px * 1.55 + hash(float2(i, 17.0)) * 1024.0) / size, px);
+    float3 c = mix(float3(0.066, 0.036, 0.021), grain, 0.50) * float3(1.36, 0.98, 0.74) * (0.93 + 0.14 * r);
+    float e = min(f, w - f) / px;
+    c *= 1.0 - 0.55 * exp(-e * e * 1.1);
+    c += 0.012 * exp(-pow((f / px - 2.0) / 0.8, 2.0));
+    float2 p = float2(at.x / t.view.x, (at.y - t.view.w) / (t.view.y - t.view.w)) - float2(0.5, 0.42);
+    p.x *= min(t.view.x / t.view.y, 2.1) * 0.62;
+    float far = length(p);
+    c *= mix(1.42, 0.34, smoothstep(0.02, 1.0, far));
+    // Its polish shows the lamp.
+    c += float3(0.030, 0.021, 0.013) * exp(-far * far * 7.0);
     return float4(dither(c, at), 1.0) * t.look.x;
 }
 

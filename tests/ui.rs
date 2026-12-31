@@ -91,7 +91,7 @@ fn main() {
         comic(&shelf, n);
     }
     std::fs::write(shelf.join("Broken.cbz"), b"nope").unwrap();
-    let mut store = Store { window: Some([50.0, 50.0, 1100.0, 760.0]), ..Store::default() };
+    let mut store = Store { window: Some([50.0, 50.0, 1100.0, 760.0]), loose: true, ..Store::default() };
     store.add([shelf.clone()]);
     store.save(&root).unwrap();
     unsafe { std::env::set_var("LONGBOX_DIR", &root) };
@@ -283,6 +283,46 @@ fn main() {
             assert!(a.reader.path == akira && a.reader.is_open() && a.shelves.gone.len() == 1);
             t.key("escape");
             assert!(t.app().shelves.gone.is_empty());
+
+            // The comics of a series lie on a pile. A press takes it apart, and the way back closes it again.
+            t.key("cmd-5");
+            let two = shelf.join("Saga 010 (2013).cbt");
+            let a = t.app();
+            let front = a.shelves.order()[2].clone();
+            assert!(a.shelves.order().len() == 3 && a.shelves.pile(&front).is_some_and(|p| p.name == "Saga" && p.all.len() == 2));
+            // One that somebody has read is not on top.
+            assert_eq!(front, two);
+            let p = t.app().shelves.home(&front).unwrap();
+            t.d.move_to(p.x + p.w / 2.0, p.y + p.h / 2.0);
+            t.rest();
+            assert_eq!(t.app().display().title, "Saga, 2 comics");
+            t.d.click(p.x + p.w / 2.0, p.y + p.h / 2.0);
+            t.rest();
+            let a = t.app();
+            assert!(!a.reader.is_open() && a.pile.as_deref() == Some("Saga") && a.shelves.order() == [saga.clone(), two.clone()]);
+            t.open(saga.clone());
+            t.key("escape");
+            t.until("back in the pile", |a| a.reader.show == Stand::Off);
+            assert!(t.app().pile.is_some());
+            // The search is for all comics, and then the pile is still open.
+            t.key("a");
+            assert_eq!(t.app().shelves.order().len(), 3);
+            t.key("escape");
+            assert!(t.app().pile.is_some() && t.app().shelves.order().len() == 2);
+            key(&mut t, "key-Library");
+            assert!(t.app().pile.is_none() && t.app().shelves.order().len() == 3);
+            for k in ["left", "right", "right", "enter"] {
+                t.key(k);
+            }
+            assert!(t.app().pile.is_some());
+            t.key("escape");
+            assert!(t.app().pile.is_none());
+            // A comic that opens from a pile flies back there.
+            t.open(saga.clone());
+            t.key("escape");
+            t.until("back on the pile", |a| a.reader.show == Stand::Off);
+            t.key("cmd-5");
+            assert_eq!(t.app().shelves.order().len(), 4);
 
             app.update(t.d.cx(), |a, cx| a.open(shelf.join("Broken.cbz"), cx));
             t.until("a broken file", |a| a.reader.show == Stand::Off);

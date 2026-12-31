@@ -42,6 +42,8 @@ pub struct Store {
     pub panels: bool,
     /// Whether the strip of pages stays.
     pub strip: bool,
+    /// Whether each comic stands on its own, and not in the pile of its series.
+    pub loose: bool,
     /// When each comic came to the shelf, in seconds since 1970.
     pub added: BTreeMap<PathBuf, u64>,
     /// The height of a cover on the shelf, when the user has chosen one.
@@ -52,7 +54,7 @@ pub struct Store {
 
 /// The usual height of a cover, and the least and the most.
 pub const HIGH: f32 = 214.0;
-pub const LOW_MOST: (f32, f32) = (130.0, 460.0);
+pub const LOW_MOST: (f32, f32) = (130.0, 560.0);
 /// How long a comic that nobody has opened is new, in seconds.
 const NEW: u64 = 21 * 24 * 3600;
 
@@ -111,6 +113,7 @@ impl Store {
             single: yes(v, "single"),
             panels: yes(v, "panels"),
             strip: yes(v, "strip"),
+            loose: yes(v, "loose"),
             added: list(v.get("added")).iter().filter_map(|a| Some((PathBuf::from(a.get("path")?.as_str()?), a.get("at")?.as_f64()? as u64))).collect(),
             // The first versions always wrote the usual height.
             high: number(v, "high").map(|h| h as f32).filter(|&h| h != HIGH).map(|h| h.clamp(LOW_MOST.0, LOW_MOST.1)),
@@ -140,6 +143,7 @@ impl Store {
             ("single".into(), Value::Bool(self.single)),
             ("panels".into(), Value::Bool(self.panels)),
             ("strip".into(), Value::Bool(self.strip)),
+            ("loose".into(), Value::Bool(self.loose)),
             ("added".into(), Value::Array(self.added.iter().map(|(p, &at)| Value::Object(vec![("path".into(), path(p)), ("at".into(), Value::Number(at as f64))])).collect())),
         ];
         if let Some(h) = self.high {
@@ -232,6 +236,11 @@ pub fn title(path: &Path) -> String {
     name.to_string()
 }
 
+/// The series of a title: `Absolute Batman #9` is one of `Absolute Batman`.
+pub fn series(title: &str) -> &str {
+    title.rsplit_once(" #").map_or(title, |s| s.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,12 +253,13 @@ mod tests {
         assert_eq!(t("Watchmen 1986.cbr"), "Watchmen 1986");
         assert_eq!(t("Saga_000.cbz"), "Saga #0");
         assert_eq!(t("(untitled).cbz"), "(untitled)");
+        assert_eq!((series("Absolute Batman #9"), series("Watchmen 1986")), ("Absolute Batman", "Watchmen 1986"));
     }
 
     #[test]
     fn saves_and_loads() {
         let dir = std::env::temp_dir().join(format!("longbox-store-{}", std::process::id()));
-        let mut s = Store { single: true, panels: true, high: Some(180.0), window: Some([10.0, 20.5, 900.0, 700.0]), ..Store::default() };
+        let mut s = Store { single: true, panels: true, loose: true, high: Some(180.0), window: Some([10.0, 20.5, 900.0, 700.0]), ..Store::default() };
         s.add(["/a/Böse \"1\".cbz".into(), "/b".into()]);
         s.remove(Path::new("/b/x.cbz"));
         s.shelf.push("/b/y.cbz".into());
