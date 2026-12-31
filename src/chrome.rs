@@ -448,7 +448,10 @@ impl App {
         let has = self.motions.to("clear", if self.query.is_empty() { 0.0 } else { 1.0 }, 24.0);
         let w = 184.0 + 34.0 * focus;
         let awake = self.awake;
+        // The drawing has room around the field for the ring.
+        let room = 5.0;
         let field = canvas(move |c, b| {
+            let b = inset(b, room);
             let b = Rect::new(b.x, b.y, b.w, b.h - 1.0);
             let r = b.h / 2.0;
             let curve = Curve::Circular;
@@ -461,7 +464,8 @@ impl App {
             c.rect_gradient_curve(b, r, curve, &down(&[(0.0, mix(0x63666b, 0x2f6fc4, focus)), (1.0, mix(0xa2a5a9, 0x5d9be4, focus))]));
             let f = inset(b, 1.0);
             c.rounded_curve(f, r - 1.0, curve, mix(0xf3f4f5, 0xffffff, awake));
-            c.rect_gradient_curve(Rect::new(f.x, f.y, f.w, 8.0), 4.0, curve, &down(&[(0.0, shade(0.17)), (1.0, shade(0.0))]));
+            // The shadow has the shape of the whole field, so it does not come out at the round ends.
+            c.rect_gradient_curve(f, r - 1.0, curve, &down(&[(0.0, shade(0.17)), (8.0 / f.h, shade(0.0)), (1.0, shade(0.0))]));
         });
         let clear = button(symbol("xmark.circle.fill").size(12).color(rgb(0x93969b)))
             .hover(|n| n)
@@ -469,7 +473,7 @@ impl App {
             .opacity(has)
             .when(self.query.is_empty(), |n| n.passthrough().ax_hidden())
             .on_click(|this: &mut App, _, _| this.set_query(String::new()));
-        stack().w(w).h(KEY).child(field.absolute().inset(0)).child(
+        stack().w(w).h(KEY).child(field.absolute().left(-room).right(-room).top(-room).bottom(-room).passthrough()).child(
             row()
                 .absolute()
                 .left(9)
@@ -518,7 +522,7 @@ impl App {
             let f = inset(b, 1.0);
             c.rect_gradient(f, r - 1.0, &down(&[(0.0, rgb(0xe2e6cd)), (0.499, rgb(0xeef1df)), (0.5, rgb(0xe3e8cf)), (1.0, rgb(0xeff2e2))]));
             // The glass lies below the plate, so its edges are dark.
-            c.rect_gradient(Rect::new(f.x, f.y, f.w, 9.0), r - 1.0, &down(&[(0.0, shade(0.30)), (0.35, shade(0.10)), (1.0, shade(0.0))]));
+            c.rect_gradient(f, r - 1.0, &down(&[(0.0, shade(0.30)), (3.0 / f.h, shade(0.10)), (9.0 / f.h, shade(0.0)), (1.0, shade(0.0))]));
             for (x, a) in [(f.x, 90.0), (f.x + f.w - 4.0, 270.0)] {
                 c.rect_gradient(Rect::new(x, f.y + 3.0, 4.0, f.h - 6.0), 0.0, &Gradient::linear(a, &[(0.0, shade(0.10)), (1.0, shade(0.0))]));
             }
