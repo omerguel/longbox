@@ -794,7 +794,12 @@ impl App {
         let (px, r, up) = (self.scale, &self.reader, self.up());
         let records = &self.store.records;
         let mut beside = r.stages_beside();
-        beside.extend(self.landing.iter().map(Reader::stage));
+        beside.extend(self.landing.iter().map(|l| {
+            // At the end of its way, it goes below the table with the shelf.
+            let hides = r.cover_up() * (1.0 - smoothstep(0.05, 0.5, l.fly.at));
+            let s = l.stage();
+            if hides > 0.0 { Stage { open: [0.0; 4], dim: hides, rim: 0.0, ..s } } else { s }
+        }));
         beside.extend(self.parting.iter().map(|(stage, way)| {
             // It goes to the side of the pages that are read.
             let far = (r.w * px * 0.5 + stage.page_w * 1.4) * way.at;
