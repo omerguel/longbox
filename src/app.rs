@@ -9,11 +9,11 @@ use crate::motion::{Clock, Glide, Motions, Spring, smoothstep};
 use crate::objc::{Id, NIL, class, pool, send};
 use crate::panels::panels;
 use crate::picture::{self, Picture};
-use crate::press::{Frame, Gpu, Pill, Press, Stage};
+use crate::press::{Frame, Gpu, Pill, Press, Stage, Tag};
 use crate::reader::{Pic, Place, Read, Reader, Stand, Ways};
 use crate::sel;
 use crate::sheet::Sheet;
-use crate::shelf::Shelves;
+use crate::shelf::{About, Shelves};
 use crate::store::{self, Comic, Record, Store};
 use crate::strip::{SMALL, Scrub, Strip};
 use coffee::*;
@@ -189,6 +189,9 @@ impl App {
         let (sources, hidden) = (self.store.sources.clone(), self.store.hidden.clone());
         cx.spawn(&cx.entity(), move || store::scan(&sources, &hidden), |this: &mut App, comics, cx| {
             this.scanned = true;
+            if this.store.note(&comics, store::now()) {
+                this.changed(cx);
+            }
             if this.comics != comics {
                 this.comics = comics;
                 this.name_all();
@@ -399,6 +402,10 @@ impl App {
         }
         self.keep_place(cx);
         let path = self.reader.path.clone();
+        if self.reader.count > 0 && !self.store.records.contains_key(&path) {
+            // Somebody has opened it, so it is not new any more.
+            self.put_record(Record { marks: self.reader.marks.clone(), back: self.reader.backwards, ..Record::default() }, cx);
+        }
         if self.shelves.home(&path).is_none()
             && let Some(n) = self.shelves.place_of(&path)
         {
@@ -569,7 +576,7 @@ impl App {
 
     fn whole(&mut self, cx: &mut Cx) {
         if !self.reader.is_open() {
-            self.shelves.want = store::HIGH;
+            self.shelves.fit_again();
         } else if self.reader.leave_panels() {
             self.keep_ways(cx);
         } else {
@@ -587,7 +594,7 @@ impl App {
         match key {
             Key::Farther => less,
             Key::Nearer => more,
-            Key::Whole => if self.reader.is_open() { less } else { self.shelves.want != store::HIGH },
+            Key::Whole => if self.reader.is_open() { less } else { !self.shelves.fits },
             _ => true,
         }
     }
@@ -890,11 +897,12 @@ impl App {
         self.shelves.gone = out.map(|r| (r.path.clone(), 1.0 - smoothstep(0.0, 0.3, r.fly.at))).collect();
         self.shelves.covered = self.reader.is_open();
         if self.up() < 1.0 {
-            let records = &self.store.records;
-            moves |= self.shelves.step(dt, |p| records.get(p).cloned());
+            let (store, now) = (&self.store, store::now());
+            moves |= self.shelves.step(dt, |p| about(store, p, now));
         }
-        if self.store.high != self.shelves.want {
-            self.store.high = self.shelves.want;
+        let high = (!self.shelves.fits).then_some(self.shelves.want);
+        if self.store.high != high {
+            self.store.high = high;
             self.changed(cx);
         }
         self.keep_place(cx);
@@ -904,12 +912,12 @@ impl App {
     /// The whole picture below the toolbar.
     pub fn frame(&self) -> Frame {
         let (px, r, up) = (self.scale, &self.reader, self.up());
-        let records = &self.store.records;
+        let (store, now) = (&self.store, store::now());
         let mut beside = r.stages_beside();
         beside.extend(self.landing.iter().map(|l| {
             // At the end of its way, it goes below the table with the shelf.
             let hides = r.cover_up() * (1.0 - smoothstep(0.05, 0.5, l.fly.at));
-            let s = l.stage();
+            let s = Stage { tag: self.shelves.tag(&l.path), ..l.stage() };
             if hides > 0.0 { Stage { open: [0.0; 4], dim: hides, rim: 0.0, ..s } } else { s }
         }));
         beside.extend(self.parting.iter().map(|(stage, way)| {
@@ -923,9 +931,9 @@ impl App {
             scale: px,
             top: r.top * px,
             bar: (self.bar * px).round(),
-            shelf: (up < 1.0).then(|| self.shelves.picture(|p| records.get(p).map_or((0.0, false), |r| (r.part, r.back)))),
+            shelf: (up < 1.0).then(|| self.shelves.picture(|p| about(store, p, now))),
             table: up,
-            book: (r.show == Stand::On).then(|| r.stage()),
+            book: (r.show == Stand::On).then(|| Stage { tag: if r.follows { Tag::default() } else { self.shelves.tag(&r.path) }, ..r.stage() }),
             beside,
             pills: self.pills.clone(),
             plates: if r.show == Stand::On { self.strip.plates(r) } else { Vec::new() },
@@ -1220,6 +1228,11 @@ impl App {
             .on_drag(|_: &mut App, _, _| {}),
         )
     }
+}
+
+fn about(store: &Store, path: &Path, now: u64) -> About {
+    let r = store.records.get(path);
+    About { new: store.is_new(path, now), started: r.is_some_and(Record::is_started), back: r.is_some_and(|r| r.back) }
 }
 
 /// The words at the two ends of the track. From right to left, a comic starts at the right end.

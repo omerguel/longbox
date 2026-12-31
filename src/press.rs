@@ -2,7 +2,7 @@
 
 use crate::objc::{Id, NIL, Obj, class, pool, send, text, words};
 use crate::panels::{HIGH, Small};
-use crate::picture::{Picture, shrink};
+use crate::picture::{Picture, shrink, word};
 use crate::sel;
 use crate::sheet::Sheet;
 use crate::turn::{Fold, LEAVES};
@@ -275,8 +275,9 @@ pub struct Stage {
     pub rim: f32,
     /// Whether the pages go from right to left. Then the picture is the mirror of the model.
     pub back: bool,
-    /// How much of the light of the shelf is on the cover.
+    /// How much of the light of the shelf is on the cover, and what its corner shows.
     pub gloss: f32,
+    pub tag: Tag,
     pub left: Option<Shown>,
     pub right: Option<Shown>,
     pub leaves: Vec<Roll>,
@@ -309,6 +310,7 @@ pub struct Card {
     pub flat: bool,
     /// Whether its fold is at the right side.
     pub back: bool,
+    pub tag: Tag,
     pub picture: Option<Texture>,
 }
 
@@ -333,18 +335,25 @@ impl Default for Card {
             light: 1.0,
             flat: false,
             back: false,
+            tag: Tag::default(),
             picture: None,
         }
     }
 }
 
-/// The mark below a cover: a blue light, or a ribbon.
+/// The ribbon of a bookmark at a small page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mark {
     pub at: [f32; 4],
-    pub ribbon: bool,
     pub on: f32,
-    pub light: f32,
+}
+
+/// What the open upper corner of a comic shows: how much of the red sash with the word, and how much of
+/// the ribbon of a comic that somebody reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tag {
+    pub new: f32,
+    pub ribbon: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -358,7 +367,6 @@ pub struct Shelf {
     pub glow: f32,
     pub light: f32,
     pub cards: Vec<Card>,
-    pub marks: Vec<Mark>,
 }
 
 /// A dark plate above all, with small pages on it.
@@ -482,6 +490,9 @@ pub struct Press {
     shade: Obj,
     card: Obj,
     mark: Obj,
+    /// The corner of a comic on the shelf, and of one in the air.
+    sash: Obj,
+    sash_page: Obj,
     table: Obj,
     veil: Obj,
     pill: Obj,
@@ -500,6 +511,7 @@ pub struct Press {
     net: Obj,
     wood: Texture,
     linen: Texture,
+    word: Option<Texture>,
     /// The textures with more samples to draw into, for one size of the window.
     targets: Option<(u32, u32, Obj, Obj)>,
 }
@@ -526,6 +538,8 @@ impl Press {
                 ("shade_v", "shade_f", Ink::Over),
                 ("card_v", "card_f", Ink::Over),
                 ("mark_v", "mark_f", Ink::Over),
+                ("tag_v", "tag_f", Ink::Over),
+                ("tag_page_v", "tag_f", Ink::Over),
                 ("plane_v", "table_f", Ink::Over),
                 ("plane_v", "veil_f", Ink::Over),
                 ("pill_v", "pill_f", Ink::Over),
@@ -550,6 +564,8 @@ impl Press {
                     shade: next(),
                     card: next(),
                     mark: next(),
+                    sash: next(),
+                    sash_page: next(),
                     table: next(),
                     veil: next(),
                     pill: next(),
@@ -565,6 +581,7 @@ impl Press {
                     net: gpu.net()?,
                     wood: gpu.bake(all, "wood_f", 2048, 1024)?,
                     linen: gpu.bake(all, "linen_f", 1024, 1024)?,
+                    word: word("NEW", "HelveticaNeue-Bold", 88.0, 5.0).and_then(|(px, s)| gpu.keep(&px, s.w, s.h)),
                     targets: None,
                     gpu: gpu.clone(),
                 })
@@ -765,8 +782,22 @@ impl Press {
                 pen.program(&self.card);
                 pen.picture(c.picture.as_ref(), 0);
                 pen.plane();
+                self.tag(pen, &self.sash, c.tag, [c.at[2] + c.thick, c.at[3]], c.opacity, c.back);
             }
         }
+    }
+
+    /// The corner of a comic with this width and height. Its own numbers are there already.
+    fn tag(&self, pen: &Pen, program: &Obj, t: Tag, [w, h]: [f32; 2], opacity: f32, back: bool) {
+        if t == Tag::default() {
+            return;
+        }
+        let word = self.word.as_ref();
+        let form = word.map_or(1.0, |t| t.w as f32 / t.h as f32);
+        pen.numbers(&[w, h / crate::store::HIGH, t.new, t.ribbon, opacity, if back { 1.0 } else { 0.0 }, form, 0.0], 2);
+        pen.program(program);
+        pen.picture(word, 0);
+        pen.plane();
     }
 
     fn marks(&self, pen: &Pen, f: &Frame, marks: &[Mark], view: &[f32; 4]) {
@@ -774,7 +805,7 @@ impl Press {
         pen.program(&self.mark);
         for m in marks {
             let mut d = m.at.to_vec();
-            d.extend([if m.ribbon { 1.0 } else { 0.0 }, m.on, f.scale, m.light]);
+            d.extend([m.on, f.scale, 0.0, 0.0]);
             pen.numbers(&d, 1);
             pen.plane();
         }
@@ -804,7 +835,6 @@ impl Press {
             pen.program(&self.shelf);
             pen.picture(Some(&self.wood), 0);
             pen.plane();
-            self.marks(pen, f, &b.marks, &view);
             self.cards(pen, f, &b.cards, &view);
         }
         let mut table = view.to_vec();
@@ -827,6 +857,7 @@ impl Press {
             for (b, d) in &all {
                 pen.numbers(d, 0);
                 self.pages(pen, b);
+                self.tag(pen, &self.sash_page, b.tag, [b.page_w + b.thick_right, b.page_h], 1.0 - b.dim, b.back);
             }
         }
         for p in &f.pills {

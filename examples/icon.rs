@@ -149,7 +149,7 @@ fn main() {
     let k = b.leaves[0].fold(form);
 
     let side = ART as f32;
-    let shelf = Shelf { row: 1240.0, board: 17.0 * K, front: 21.0 * K, first: side - 1240.0, glow: 0.0, light: 1.0, cards: Vec::new(), marks: Vec::new() };
+    let shelf = Shelf { row: 1240.0, board: 17.0 * K, front: 21.0 * K, first: side - 1240.0, glow: 0.0, light: 1.0, cards: Vec::new() };
     let foot = side - (21.0 + 5.0) * K;
     let spine = ((side - W) / 2.0 - 4.0).round();
     let book = Stage {

@@ -873,6 +873,7 @@ impl Reader {
             dim,
             rim,
             back: self.backwards,
+            tag: crate::press::Tag::default(),
             gloss: if self.follows { 0.0 } else { 1.0 - smoothstep(0.0, 0.35, q) },
             left: left.map(|_| self.shown(left, false, form)),
             right: right.map(|_| self.shown(right, true, form)),

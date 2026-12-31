@@ -121,14 +121,10 @@ struct Shelf {
     float4 look;  // how much something from outside is over it, how dark it is, the density of the wood
 };
 
-// The wood of a board. Its picture repeats after 1024 points, so two parts of it take turns along the
-// board, at places that do not repeat.
-static float3 veneer(texture2d<float> wood, float2 uv, float px, float row) {
-    // The rows cut the wood, so the size of a step cannot come from the pixel beside.
-    level at = level(clamp(log2(2.0 / px), 0.0, 4.0));
-    float turn = smoothstep(0.36, 0.64, noise(float2(uv.x * 1.37 + row * 0.71, row), float2(4096.0), 11.0));
-    float3 a = turn < 1.0 ? wood.sample(tile_s, uv, at).rgb : 0.0, b = turn > 0.0 ? wood.sample(tile_s, float2(uv.x * 0.93 + 0.41, uv.y + 0.53), at).rgb : 0.0;
-    return mix(a, b, turn);
+// The wood. Each plank and each board takes its own part of the picture, so nothing repeats.
+static float3 veneer(texture2d<float> wood, float2 uv, float px) {
+    // The planks cut the wood, so the size of a step cannot come from the pixel beside.
+    return wood.sample(tile_s, uv, level(clamp(log2(2.0 / px), 0.0, 4.0))).rgb;
 }
 
 vertex Out plane_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]]) {
@@ -140,43 +136,50 @@ vertex Out plane_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]]) {
 }
 
 fragment float4 shelf_f(Out in [[stage_in]], constant Shelf &s [[buffer(0)]], texture2d<float> wood [[texture(0)]]) {
-    float2 at = in.pos.xy;
+    float2 at = in.pos.xy, size = float2(2048.0, 1024.0);
     float px = s.view.z, H = s.rows.x, T = s.rows.y, F = s.rows.z;
     float y = at.y - s.rows.w, n = floor(y / H), v = y - n * H;
     float wall = H - T - F, x = at.x / s.view.x * 2.0 - 1.0;
-    // Two texels for each point. Each row takes another part of the board.
-    float2 size = float2(2048.0, 1024.0);
-    float2 p = float2(at.x, y) / px * 2.0;
-    float slide = hash(float2(n + 40.0, 7.0));
-    float2 g = float2(p.x + slide * size.x, (v / px * 2.0) + (n * 0.37 + slide) * size.y) / size;
-    // The lamp hangs above the middle of the window.
-    float far = length(float2(x * 0.92, (at.y - s.view.w) / (s.view.y - s.view.w) * 0.9 - 0.25));
-    float lamp = mix(1.20, 0.60, smoothstep(0.0, 1.35, far));
+    // How large the things on the shelf are.
+    float k = F / (14.0 * px);
+    // The lamp hangs above the middle of the window, and the sides of the case keep some light away.
+    float2 q = float2(x, (at.y - s.view.w) / (s.view.y - s.view.w));
+    float lamp = mix(1.10, 0.74, smoothstep(0.15, 1.35, length(float2(q.x * 0.95, q.y * 0.80 - 0.18))));
+    float side = min(at.x, s.view.x - at.x) / px;
+    lamp *= 1.0 - 0.42 * exp(-side / 16.0) - 0.16 * exp(-side / 70.0);
     float3 c;
     if (v < wall) {
-        c = veneer(wood, g, px, n + 60.0);
-        float up = v / px, down = (wall - v) / px;
-        // The board above keeps the light away, and the corner at the board below is dark too.
-        float shade = 1.0 - 0.66 * exp(-up / 11.0) - 0.30 * exp(-up / 52.0);
-        shade *= 1.0 - 0.42 * exp(-down / 5.0) - 0.10 * exp(-down / 26.0);
-        // Light falls on the wall from above and gets weaker on its way down.
-        shade *= 1.0 + 0.16 * exp(-pow((up / (wall / px) - 0.52) / 0.34, 2.0));
-        c *= shade * lamp * float3(0.62, 0.575, 0.54);
-    } else if (v < wall + T) {
-        float t = (v - wall) / T;
-        float2 u = float2(p.x * 0.9 + slide * 900.0, (n * 0.61 + 0.2) * size.y + t * 60.0) / size;
-        c = veneer(wood, u, px, n + 160.0) * float3(1.62, 1.50, 1.36);
-        c *= mix(0.30, 1.02, pow(t, 0.75)) * lamp;
-        // Its polish gives a little of the lamp back.
-        c += float3(0.05, 0.042, 0.034) * smoothstep(0.35, 1.0, t) * exp(-x * x * 3.0) * lamp;
+        // The back of the case: planks that go from the top to the floor, behind all shelves.
+        float w = 132.0 * px, i = floor(at.x / w), f = at.x - i * w, r = hash(float2(i + 11.0, 3.0));
+        float2 u = float2(y / px * 2.0 + r * 1531.0, f / px * 2.0 + hash(float2(i, 9.0)) * 1024.0) / size;
+        float3 grain = veneer(wood, u, px);
+        // The wall is calm, so the covers stand out.
+        c = mix(float3(0.072, 0.040, 0.022), grain, 0.62) * float3(2.05, 1.72, 1.42) * (0.90 + 0.20 * r);
+        float e = min(f, w - f) / px;
+        c *= 1.0 - 0.62 * exp(-e * e * 0.9);
+        c += 0.020 * exp(-pow((f / px - 2.2) / 0.8, 2.0));
+        float up = v / (px * k), down = (wall - v) / (px * k);
+        // The board above throws a shadow, and the light gets stronger on its way down.
+        float shade = 1.0 - 0.74 * exp(-up / 9.0) - 0.34 * exp(-up / 46.0);
+        shade *= 1.0 - 0.36 * exp(-down / 4.0);
+        c *= shade * lamp;
     } else {
-        float t = (v - wall - T) / F, d = (v - wall - T) / px;
-        float2 u = float2(p.x + slide * 1300.0, (n * 0.23 + 0.55) * size.y + d * 2.0) / size;
-        c = veneer(wood, u, px, n + 160.0) * float3(1.84, 1.70, 1.52);
-        // The edge is a little round: light above, dark below.
-        c *= mix(1.10, 0.62, smoothstep(0.0, 1.0, t)) * lamp;
-        c += float3(1.0, 0.86, 0.68) * (0.20 * exp(-d * d * 1.4) + 0.028 * exp(-d / 3.0)) * lamp;
-        c *= 1.0 - 0.55 * smoothstep(F / px - 1.6, F / px, d);
+        float slide = hash(float2(n + 40.0, 7.0));
+        float along = at.x / px * 2.0 + slide * 2048.0;
+        if (v < wall + T) {
+            float t = (v - wall) / T;
+            c = veneer(wood, float2(along * 0.8, (n * 0.61 + 0.2) * size.y + t * 44.0) / size, px) * float3(3.5, 2.9, 2.35);
+            c *= mix(0.40, 1.0, pow(t, 0.7)) * lamp;
+            // Its polish gives a little of the lamp back.
+            c += float3(0.075, 0.062, 0.048) * smoothstep(0.30, 1.0, t) * exp(-x * x * 1.6) * lamp;
+        } else {
+            float t = (v - wall - T) / F, d = (v - wall - T) / px;
+            c = veneer(wood, float2(along, (n * 0.23 + 0.55) * size.y + d * 2.0) / size, px) * float3(3.9, 3.15, 2.45);
+            // The edge is a little round: light above, dark below.
+            c *= mix(1.12, 0.60, smoothstep(0.0, 1.0, t)) * lamp;
+            c += float3(1.0, 0.88, 0.70) * (0.30 * exp(-d * d * 1.2) + 0.05 * exp(-d / 3.0)) * lamp;
+            c *= 1.0 - 0.60 * smoothstep(F / px - 1.6, F / px, d);
+        }
     }
     // Files are above the window: it says that it takes them.
     if (s.look.x > 0.0) {
@@ -219,8 +222,10 @@ fragment float4 shade_f(Out in [[stage_in]], constant Card &c [[buffer(1)]]) {
     else hi.x += c.look.z;
     // The lamp is above, so the shadow falls down. What comes nearer to the eye has a wider one.
     float far = out_of + lean * 90.0;
-    float2 fall = float2(0.0, 2.5 + far * 0.55) * px;
-    float wide = soft_box(p - fall, lo + float2(2.0, 3.0) * px, hi - float2(2.0, 0.0) * px, (7.0 + far * 0.75) * px);
+    // A larger cover stands farther from the wall.
+    float k = c.room.z > 0.5 ? 1.0 : clamp(c.rect.w / (214.0 * px), 0.8, 1.6);
+    float2 fall = float2(0.0, 2.5 * k + far * 0.55) * px;
+    float wide = soft_box(p - fall, lo + float2(2.0, 3.0) * px, hi - float2(2.0, 0.0) * px, (8.5 * k + far * 0.75) * px);
     float close = soft_box(p - float2(0.0, 1.0 * px), lo, hi, 2.4 * px);
     float dark = 1.0 - (1.0 - 0.74 * wide) * (1.0 - 0.46 * close * exp(-out_of / 7.0));
     float4 out = float4(0.0, 0.0, 0.0, dark * c.look.w);
@@ -232,14 +237,11 @@ fragment float4 shade_f(Out in [[stage_in]], constant Card &c [[buffer(1)]]) {
     return out;
 }
 
-vertex Out card_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], constant Card &c [[buffer(1)]]) {
-    Out o;
-    // x starts at its fold.
-    o.m = float2(i & 1, i >> 1) * (c.rect.zw + float2(c.look.z, 0.0));
-    o.q = 0.0;
+// Where a place of a cover is on the screen. x starts at its fold.
+static float4 card_at(constant float4 &view, constant Card &c, float2 m) {
     // It stands on its foot and leans out there, and it turns around its middle.
     float eye = c.rect.w * 4.2;
-    float3 p = float3((o.m.x - c.rect.z * 0.5) * (c.room.w > 0.5 ? -1.0 : 1.0), o.m.y - c.rect.w, 0.0);
+    float3 p = float3((m.x - c.rect.z * 0.5) * (c.room.w > 0.5 ? -1.0 : 1.0), m.y - c.rect.w, 0.0);
     p = float3(p.x, p.y * cos(c.pose.x), -p.y * sin(c.pose.x));
     p = float3(p.x * cos(c.pose.y) + p.z * sin(c.pose.y), p.y, p.z * cos(c.pose.y) - p.x * sin(c.pose.y));
     p.z += c.pose.z;
@@ -247,7 +249,14 @@ vertex Out card_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], con
     // The eye is in front of the middle of the cover.
     float2 mid = c.rect.xy + c.rect.zw * 0.5, at = c.rect.xy + float2(c.rect.z * 0.5, c.rect.w) + p.xy;
     float2 ndc = float2(mid.x * 2.0 / view.x - 1.0, 1.0 - mid.y * 2.0 / view.y), off = (at - mid) * 2.0 / view.xy;
-    o.pos = float4(ndc.x * w + off.x, ndc.y * w - off.y, 0.5 * w, w);
+    return float4(ndc.x * w + off.x, ndc.y * w - off.y, 0.5 * w, w);
+}
+
+vertex Out card_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], constant Card &c [[buffer(1)]]) {
+    Out o;
+    o.m = float2(i & 1, i >> 1) * (c.rect.zw + float2(c.look.z, 0.0));
+    o.q = 0.0;
+    o.pos = card_at(view, c, o.m);
     return o;
 }
 
@@ -298,11 +307,10 @@ fragment float4 card_f(Out in [[stage_in]], constant Card &c [[buffer(1)]], text
     return float4(out * a, a);
 }
 
-// The mark below a cover, on the front of its board: a blue light for a comic that nobody has read,
-// and a ribbon that hangs out of one that somebody reads.
+// The ribbon of a bookmark at a small page of the strip.
 struct Mark {
     float4 rect;  // the place of the drawing
-    float4 how;   // 0 the light and 1 the ribbon, how much it is there, the pixels of a point, how dark it is
+    float4 how;   // how much it is there, the pixels of a point
 };
 
 vertex Out mark_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], constant Mark &k [[buffer(1)]]) {
@@ -328,24 +336,9 @@ static float3 silk(float2 p, float w) {
 }
 
 fragment float4 mark_f(Out in [[stage_in]], constant Mark &k [[buffer(1)]]) {
-    float px = k.how.z, on = k.how.y;
+    float px = k.how.y, on = k.how.x;
     float2 p = in.m / px, size = k.rect.zw / px;
-    if (k.how.x < 0.5) {
-        float2 o = p - size * 0.5;
-        float r = 3.6, d = length(o);
-        float a = clamp((r - d) * px + 0.5, 0.0, 1.0), hole = clamp((r + 1.0 - d) * px + 0.5, 0.0, 1.0);
-        // It sits in a small hole, and its lower side is the brightest.
-        float3 blue = mix(srgb(float3(0.13, 0.42, 0.88)), srgb(float3(0.60, 0.88, 1.0)), smoothstep(-r, r, o.y));
-        blue += 0.75 * exp(-dot(o - float2(-0.4, -1.7), o - float2(-0.4, -1.7)) / 1.5);
-        float4 c = float4(srgb(float3(0.10, 0.06, 0.04)) * hole * 0.9, hole * 0.9);
-        float low = clamp((r + 1.6 - length(o - float2(0.0, 0.7))) * px, 0.0, 1.0) * (1.0 - hole);
-        c += float4(float3(1.0, 0.85, 0.7), 1.0) * low * 0.16;
-        c = mix(c, float4(blue, 1.0), a);
-        float halo = 0.30 * exp(-max(d - r, 0.0) / 2.2) * (1.0 - hole);
-        c += float4(srgb(float3(0.35, 0.68, 1.0)) * halo, halo * 0.4);
-        return c * float4(float3(k.how.w), 1.0) * on;
-    }
-    // The first part lies on the board, then it goes over the edge and hangs down.
+    // The first part comes over the upper edge of the page, then it hangs down.
     float w = size.x - 6.0, lies = 5.0;
     float2 q = p - float2(3.0, 0.0);
     float len = lies + (size.y - lies - 4.0) * on;
@@ -355,7 +348,6 @@ fragment float4 mark_f(Out in [[stage_in]], constant Mark &k [[buffer(1)]]) {
     c *= p.y < lies ? mix(0.55, 1.0, p.y / lies) : 1.0;
     c += 0.10 * exp(-pow((p.y - lies - 0.5) / 1.1, 2.0));
     c *= 1.0 - 0.30 * smoothstep(lies, size.y, p.y);
-    c *= k.how.w;
     float all = a + shadow * (1.0 - a);
     return float4(c * a, all) * smoothstep(0.0, 0.25, on);
 }
@@ -834,4 +826,72 @@ fragment float4 leaf_f(Out in [[stage_in]], bool front [[front_facing]], constan
     float shine = 0.09 * pow(max(dot(N, H), 0.0), 50.0) * sin(a);
     float o = corners(s, in.m) * shown(s, model_at(s, in.pos.xy));
     return float4((c * pow(light, 2.2) + shine) * o, o);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The open upper corner of a comic: a red sash for a new one, and the ribbon of one that somebody reads
+
+struct Tag {
+    float4 size;  // the width of the comic, the pixels of a unit, how much of the sash and of the ribbon is there
+    float4 how;   // the opacity, 1 for a fold at the right side, the form of the word
+};
+
+static float2 tag_place(uint i, constant Tag &t) { return float2(t.size.x, 0.0) + (float2(i & 1, i >> 1) * 74.0 + float2(-66.0, -8.0)) * t.size.y; }
+
+vertex Out tag_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], constant Card &c [[buffer(1)]], constant Tag &t [[buffer(2)]]) {
+    Out o;
+    o.m = tag_place(i, t);
+    o.q = 0.0;
+    o.pos = card_at(view, c, o.m);
+    return o;
+}
+
+vertex Out tag_page_v(uint i [[vertex_id]], constant Scene &s [[buffer(0)]], constant Tag &t [[buffer(2)]]) {
+    Out o;
+    o.m = tag_place(i, t);
+    o.q = 0.0;
+    o.pos = seen(s, float3(s.book.xy + o.m, 0.0), 0.0);
+    return o;
+}
+
+static float4 over(float4 below, float3 c, float a) { return float4(c * a, a) + below * (1.0 - a); }
+
+fragment float4 tag_f(Out in [[stage_in]], constant Tag &t [[buffer(2)]], texture2d<float> word [[texture(0)]]) {
+    // From the corner: x to the fold, and y down.
+    float2 p = float2(t.size.x - in.m.x, in.m.y) / t.size.y;
+    float w = max(max(fwidth(p.x), fwidth(p.y)), 1e-4), on_cover = clamp(0.5 + min(p.x, p.y) / w, 0.0, 1.0);
+    float4 out = 0.0;
+    if (t.size.w > 0.0) {
+        // It comes out of the pages, over the upper edge of the cover.
+        float wide = 13.0, len = 2.4 + 40.0 * t.size.w;
+        float2 q = float2(p.x - 12.0, p.y + 2.4);
+        out = over(out, 0.0, 0.50 * clamp(0.5 - tongue(q - float2(-0.6, 1.6), wide, len) / 2.4, 0.0, 1.0) * on_cover);
+        float3 c = silk(float2(wide - q.x, q.y) * (9.0 / wide), 9.0) * mix(0.55, 1.0, smoothstep(0.0, 2.4, q.y));
+        c += 0.10 * exp(-pow((q.y - 3.2) / 1.0, 2.0));
+        out = over(out, c, clamp(0.5 - tongue(q, wide, len) / w, 0.0, 1.0));
+    }
+    if (t.size.z > 0.0) {
+        // The sash goes around the corner. Without it, it lies beyond the corner.
+        float mid = 26.0 - 44.0 * (1.0 - t.size.z), half_w = 8.2, edge = 2.4;
+        float d = (p.x + p.y) * 0.70711, along = (p.y - p.x) * 0.70711, far = mid + half_w;
+        out = over(out, 0.0, 0.46 * exp(-max(abs(d - mid - 0.8) - half_w, 0.0) / 1.9) * on_cover);
+        // Its two ends go behind the comic.
+        float back = min(max(max(p.y, p.x - far * 1.41421 - edge), far - d), max(max(p.x, p.y - far * 1.41421 - edge), far - d));
+        out = over(out, srgb(float3(0.40, 0.05, 0.04)), clamp(0.5 - back / w, 0.0, 1.0));
+        float q = (d - mid) / half_w, end = min(p.x, p.y);
+        float3 c = mix(srgb(float3(0.93, 0.25, 0.19)), srgb(float3(0.74, 0.10, 0.08)), smoothstep(-1.0, 1.0, q));
+        c *= 1.0 - 0.45 * exp(-max(end + edge, 0.0) / 2.6);
+        c += float3(0.10, 0.045, 0.035) * exp(-pow((along + 4.0) / 11.0, 2.0)) * (1.0 - 0.5 * abs(q));
+        // A fine light line near each side.
+        c = mix(c, float3(1.0, 0.80, 0.74), 0.42 * clamp(0.5 - (abs(abs(d - mid) - half_w + 1.4) - 0.30) / w, 0.0, 1.0));
+        float high = 10.4;
+        float2 uv = float2((t.how.y > 0.5 ? -along : along) / (high * t.how.z), (d - mid) / high) + 0.5;
+        float2 in_word = step(abs(uv - 0.5), float2(0.5));
+        float here = in_word.x * in_word.y;
+        c *= 1.0 - 0.45 * here * word.sample(smooth_s, uv + float2(0.0, 0.055), bias(-0.7)).r;
+        c = mix(c, float3(0.97, 0.95, 0.93), here * word.sample(smooth_s, uv, bias(-0.7)).r);
+        float shape = max(abs(d - mid) - half_w, -edge - end);
+        out = over(out, c, clamp(0.5 - shape / w, 0.0, 1.0));
+    }
+    return out * t.how.x;
 }

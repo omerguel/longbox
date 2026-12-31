@@ -2,21 +2,25 @@
 
 use crate::covers::Cover;
 use crate::motion::{Roll, Spring, smoothstep};
-use crate::press::{self, Card, Mark};
+use crate::press::{self, Card, Tag};
 use crate::reader::Place;
-use crate::store::{HIGH, LOW_MOST, Record};
+use crate::store::{HIGH, LOW_MOST};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-/// The free space at the sides of the window, between two covers, and above a cover.
-const SIDE: f32 = 40.0;
-const GAP: f32 = 38.0;
-const AIR: f32 = 30.0;
-/// The upper side of a board that shows, its front, and how far a cover stands behind its edge.
-const BOARD: f32 = 16.0;
-const FRONT: f32 = 20.0;
-const STAND: f32 = 5.0;
+/// The free space at the sides of the window. The other lengths are for covers with the usual height: the
+/// space between two of them and above them, the upper side of a board that shows, its front, and how far
+/// a cover stands behind its edge.
+const SIDE: f32 = 44.0;
+const GAP: f32 = 40.0;
+const AIR: f32 = 32.0;
+const BOARD: f32 = 13.0;
+const FRONT: f32 = 14.0;
+const STAND: f32 = 4.0;
+/// How many shelves a window shows, when the user has not chosen a size, and the covers for that.
+const ROWS: f32 = 3.0;
+const FITS: (f32, f32) = (190.0, 400.0);
 /// The width of a usual comic for the height 1.
 const PAPERBACK: f32 = 0.652;
 /// How fast covers go to a new place, come and go, answer the pointer and answer a press.
@@ -28,6 +32,16 @@ const PUSH: f32 = 55.0;
 /// The time between two covers that come at the same time, and the most of them that wait.
 const AFTER: f32 = 0.028;
 const WAITS: usize = 14;
+
+/// What the shelf must know about a comic.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct About {
+    pub new: bool,
+    /// Whether somebody is in the middle of it.
+    pub started: bool,
+    /// Whether its pages go from right to left.
+    pub back: bool,
+}
 
 /// What a cover does now.
 #[derive(Clone, Debug, Default)]
@@ -50,8 +64,8 @@ struct Spot {
     ring: Spring,
     /// How much its picture shows on its paper.
     mix: Spring,
-    /// The blue light and the ribbon below it.
-    gem: Spring,
+    /// The sash and the ribbon at its corner.
+    sash: Spring,
     ribbon: Spring,
 }
 
@@ -65,6 +79,8 @@ pub struct Shelves {
     /// The height of a cover now, and what it goes to.
     high: Spring,
     pub want: f32,
+    /// Whether the size of the covers goes with the window.
+    pub fits: bool,
     pub roll: Roll,
     /// The comics that show, in their order.
     order: Vec<PathBuf>,
@@ -99,6 +115,7 @@ impl Default for Shelves {
             still: false,
             high: Spring::rest(HIGH),
             want: HIGH,
+            fits: true,
             roll: Roll::default(),
             order: Vec::new(),
             spots: HashMap::new(),
@@ -117,19 +134,33 @@ impl Default for Shelves {
 }
 
 impl Shelves {
-    pub fn new(high: f32) -> Shelves {
-        Shelves { high: Spring::rest(high), want: high, ..Shelves::default() }
+    /// With the height of the covers that the user has chosen.
+    pub fn new(high: Option<f32>) -> Shelves {
+        let h = high.unwrap_or(HIGH);
+        Shelves { high: Spring::rest(h), want: h, fits: high.is_none(), ..Shelves::default() }
     }
 
     // Where things are. The rows start at 0, and the shelf rolls below the toolbar.
 
+    /// Everything on the shelf goes with the size of the covers.
+    fn k(&self) -> f32 {
+        self.high.at / HIGH
+    }
+
     pub fn row_high(&self) -> f32 {
-        AIR + self.high.at + STAND + FRONT
+        (AIR + HIGH + STAND + FRONT) * self.k()
+    }
+
+    /// The covers that fill this window: some shelves of them, but not less than four beside each other.
+    fn fit(&self) -> f32 {
+        let high = self.view() / ROWS / (AIR + HIGH + STAND + FRONT);
+        let wide = (self.w - SIDE * 2.0) / 4.0 / (HIGH * PAPERBACK + GAP);
+        (high.min(wide) * HIGH).clamp(FITS.0, FITS.1).round()
     }
 
     pub fn columns(&self) -> usize {
-        let slot = self.high.at * PAPERBACK + GAP;
-        (((self.w - SIDE * 2.0 + GAP * 0.5) / slot) as usize).max(1)
+        let slot = (HIGH * PAPERBACK + GAP) * self.k();
+        (((self.w - SIDE * 2.0 + GAP * self.k() * 0.5) / slot) as usize).max(1)
     }
 
     fn slot(&self) -> f32 {
@@ -146,7 +177,7 @@ impl Shelves {
             Some(Some(c)) if c.size.h > 0 => c.size.w as f32 / c.size.h as f32,
             _ => PAPERBACK,
         };
-        let w = (self.high.at * form).min(self.slot() - GAP * 0.4);
+        let w = (self.high.at * form).min(self.slot() - GAP * self.k() * 0.4);
         (w, w / form)
     }
 
@@ -154,7 +185,7 @@ impl Shelves {
     fn place(&self, path: &Path, (column, row): (usize, usize)) -> Place {
         let (w, h) = self.size_of(path);
         let slot = self.slot();
-        Place { x: SIDE + slot * column as f32 + (slot - w) / 2.0, y: self.row_high() * (row + 1) as f32 - FRONT - STAND - h, w, h }
+        Place { x: SIDE + slot * column as f32 + (slot - w) / 2.0, y: self.row_high() * (row + 1) as f32 - (FRONT + STAND) * self.k() - h, w, h }
     }
 
     fn cell(&self, n: usize) -> (usize, usize) {
@@ -199,7 +230,7 @@ impl Shelves {
         let path = self.order.get(row as usize * self.columns() + column as usize)?;
         let p = self.seen(self.place(path, (column as usize, row as usize)), false);
         // The space near a cover belongs to it too.
-        ((p.x - 4.0..p.x + p.w + 6.0).contains(&x) && (p.y - 4.0..p.y + p.h + STAND + 2.0).contains(&y)).then_some(path)
+        ((p.x - 4.0..p.x + p.w + 6.0).contains(&x) && (p.y - 4.0..p.y + p.h + STAND * self.k() + 2.0).contains(&y)).then_some(path)
     }
 
     /// The comic under the pointer, when the shelf does not roll.
@@ -232,6 +263,10 @@ impl Shelves {
     pub fn resize(&mut self, w: f32, h: f32, top: f32, scale: f32) {
         if (self.w, self.h, self.top, self.scale) != (w, h, top, scale) {
             (self.w, self.h, self.top, self.scale) = (w, h, top, scale);
+            if self.fits {
+                self.want = self.fit();
+                self.high = Spring::rest(self.want);
+            }
             self.settle();
         }
     }
@@ -294,6 +329,18 @@ impl Shelves {
     /// Makes the covers larger or smaller.
     pub fn grow(&mut self, by: f32) {
         self.want = (self.want * by).clamp(LOW_MOST.0, LOW_MOST.1);
+        self.fits = false;
+    }
+
+    /// Lets the size of the covers go with the window again.
+    pub fn fit_again(&mut self) {
+        self.fits = true;
+        self.want = self.fit();
+    }
+
+    /// What the corner of a comic shows now.
+    pub fn tag(&self, path: &Path) -> Tag {
+        self.spots.get(path).map_or(Tag::default(), |s| Tag { new: s.sash.at.clamp(0.0, 1.0), ribbon: s.ribbon.at.max(0.0) })
     }
 
     /// Moves the choice of the keys. `by` is in comics.
@@ -351,7 +398,7 @@ impl Shelves {
     // Time
 
     /// Moves all covers for `dt` seconds. True while something moves.
-    pub fn step(&mut self, dt: f32, record: impl Fn(&Path) -> Option<Record>) -> bool {
+    pub fn step(&mut self, dt: f32, about: impl Fn(&Path) -> About) -> bool {
         let still = self.still;
         let go = |s: &mut Spring, goal: f32, k: f32, near: f32| {
             if still {
@@ -359,7 +406,7 @@ impl Shelves {
             }
             s.go(goal, k, near, dt)
         };
-        self.seen = true;
+        let first = !std::mem::replace(&mut self.seen, true);
         let mut moves = self.roll.step(dt);
         if self.high.at != self.want || self.high.v != 0.0 {
             // The part of the shelves that shows stays the same.
@@ -412,12 +459,15 @@ impl Shelves {
             m |= go(&mut s.ring, if self.keys == Some(s.n) && !s.leaves { 1.0 } else { 0.0 }, 24.0, 0.004);
             let has = matches!(self.covers.get(path), Some(Some(c)) if c.texture.is_some());
             m |= go(&mut s.mix, if has { 1.0 } else { 0.0 }, 15.0, 0.004);
-            let r = record(path);
-            let started = r.as_ref().is_some_and(Record::is_started);
-            let new = r.is_none_or(|r| r.page == 0 && !r.read);
+            let a = about(path);
             let there = !is_gone && !s.leaves;
-            m |= go(&mut s.gem, if new && there { 1.0 } else { 0.0 }, 14.0, 0.004);
-            m |= go(&mut s.ribbon, if started && there { 1.0 } else { 0.0 }, if there { 10.0 } else { 40.0 }, 0.004);
+            // Both go away while the book comes to the table. The ribbon falls down when it is back.
+            let (sash, ribbon) = (if a.new && there { 1.0 } else { 0.0 }, if a.started && there { 1.0 } else { 0.0 });
+            if first {
+                (s.sash, s.ribbon) = (Spring::rest(sash), Spring::rest(ribbon));
+            }
+            m |= go(&mut s.sash, sash, 13.0, 0.004);
+            m |= go(&mut s.ribbon, ribbon, if there { 11.0 } else { 26.0 }, 0.004);
             moves |= m;
         }
         self.spots.retain(|_, s| !(s.leaves && s.show.at < 0.01));
@@ -426,16 +476,15 @@ impl Shelves {
 
     // How it looks
 
-    /// The shelves for the card. `read` tells how far a comic has been read, and whether its pages go
-    /// from right to left.
-    pub fn picture(&self, read: impl Fn(&Path) -> (f32, bool)) -> press::Shelf {
+    /// The shelves for the card.
+    pub fn picture(&self, about: impl Fn(&Path) -> About) -> press::Shelf {
         let px = self.scale;
         let (row, first) = (self.row_high(), self.top - self.roll.at);
         let near = self.visible(1);
         let mut all: Vec<(&PathBuf, &Spot)> = self.spots.iter().filter(|(_, s)| near.contains(&s.n) || s.dy.at != 0.0 || s.leaves).filter(|(_, s)| s.waits <= 0.0).collect();
         // The ones that come out are above the others.
         all.sort_by(|a, b| (a.1.out.at > 0.5).cmp(&(b.1.out.at > 0.5)).then(a.1.n.cmp(&b.1.n)));
-        let (mut cards, mut marks) = (Vec::with_capacity(all.len()), Vec::new());
+        let mut cards = Vec::with_capacity(all.len());
         for (path, s) in all {
             let moves = s.dx.at != 0.0 || s.dy.at != 0.0 || s.show.at != 1.0;
             let p = self.place(path, s.cell);
@@ -443,20 +492,8 @@ impl Shelves {
             if p.y > self.h + 60.0 || p.y + p.h < self.top - 60.0 {
                 continue;
             }
-            let (part, back) = read(path);
             let gone = self.gone.iter().find(|g| g.0 == *path).map(|g| g.1);
             let show = s.show.at.clamp(0.0, 1.0);
-            // The marks lie on the front of the board, and the cover stands behind it.
-            let foot = p.y + p.h;
-            if s.gem.at > 0.0 {
-                let d = 20.0;
-                marks.push(Mark { at: [p.x + (p.w - d) / 2.0, foot + STAND + (FRONT - d) / 2.0, d, d].map(|v| v * px), ribbon: false, on: s.gem.at * show, light: 1.0 });
-            }
-            if s.ribbon.at > 0.0 {
-                let (w, h) = (16.0, STAND + FRONT + 9.0);
-                let x = p.x + p.w * (0.13 + 0.74 * if back { 1.0 - part } else { part }) - w / 2.0;
-                marks.push(Mark { at: [(x * px).round(), foot * px, w * px, h * px], ribbon: true, on: s.ribbon.at * show, light: 1.0 });
-            }
             // One that comes or goes is a little smaller.
             let k = 0.94 + 0.06 * smoothstep(0.0, 1.0, show);
             p = Place { x: p.x + p.w * (1.0 - k) / 2.0, y: p.y + p.h * (1.0 - k), w: p.w * k, h: p.h * k };
@@ -473,7 +510,8 @@ impl Shelves {
                 pointer: self.pointer.map_or([0.5; 2], |(x, y)| [((x - p.x) / p.w).clamp(0.0, 1.0), ((y - p.y) / p.h).clamp(0.0, 1.0)]),
                 follow: s.follow.at.clamp(0.0, 1.0),
                 ring: s.ring.at.clamp(0.0, 1.0) * show,
-                back,
+                back: about(path).back,
+                tag: self.tag(path),
                 paper: cover.map_or(0xb9b2a6, |c| c.paper),
                 mix: s.mix.at.clamp(0.0, 1.0),
                 light: 1.0 + 0.006 * s.out.at,
@@ -481,7 +519,7 @@ impl Shelves {
                 ..Card::default()
             });
         }
-        press::Shelf { row: row * px, board: BOARD * px, front: FRONT * px, first: first * px, glow: self.glow.at.max(0.0), light: 1.0, cards, marks }
+        press::Shelf { row: row * px, board: BOARD * self.k() * px, front: FRONT * self.k() * px, first: first * px, glow: self.glow.at.max(0.0), light: 1.0, cards }
     }
 }
 
@@ -495,7 +533,7 @@ mod tests {
     }
 
     fn shelves(n: usize) -> Shelves {
-        let mut s = Shelves::new(HIGH);
+        let mut s = Shelves::new(Some(HIGH));
         s.resize(1180.0, 800.0, 62.0, 1.0);
         s.arrange(paths(n));
         s
@@ -504,7 +542,7 @@ mod tests {
     impl Shelves {
         fn run(&mut self, time: f32) {
             for _ in 0..(time * 175.0) as usize {
-                self.step(1.0 / 175.0, |_| None);
+                self.step(1.0 / 175.0, |_| About::default());
             }
         }
 
@@ -521,9 +559,9 @@ mod tests {
         let mut s = shelves(30);
         assert!(s.columns() == 6 && s.visible(0) == (0..18));
         s.run(1.0);
-        assert!(!s.step(0.01, |_| None));
-        let p = s.picture(|_| (0.0, false));
-        assert!(p.cards.len() == 18 && p.cards.iter().all(|c| c.opacity == 1.0) && p.marks.len() == 18);
+        assert!(!s.step(0.01, |_| About::default()));
+        let p = s.picture(|_| About::default());
+        assert!(p.cards.len() == 18 && p.cards.iter().all(|c| c.opacity == 1.0));
         // Each cover stands on its board, and on whole pixels.
         let foot = p.first + p.row - p.front - STAND;
         assert!(p.cards[..6].iter().all(|c| (c.at[1] + c.at[3] - foot).abs() < 1.0 && c.at[0].fract() == 0.0));
@@ -536,9 +574,9 @@ mod tests {
         let home = s.home(Path::new("/c/1.cbz")).unwrap();
         s.pointer = Some((home.x + home.w * 0.9, home.y + 20.0));
         assert_eq!(s.hot().unwrap(), Path::new("/c/1.cbz"));
-        assert!(s.step(0.01, |_| None));
+        assert!(s.step(0.01, |_| About::default()));
         s.run(0.6);
-        let c = s.picture(|_| (0.0, false)).cards.pop().unwrap();
+        let c = s.picture(|_| About::default()).cards.pop().unwrap();
         assert!(c.out > 11.0 && c.lean > 0.08 && c.turn < -0.05 && c.follow > 0.95);
         s.press = Some("/c/1.cbz".into());
         s.run(0.1);
@@ -548,7 +586,7 @@ mod tests {
         s.pointer = None;
         s.press = None;
         s.run(1.0);
-        assert!(!s.step(0.01, |_| None));
+        assert!(!s.step(0.01, |_| About::default()));
     }
 
     #[test]
@@ -563,7 +601,7 @@ mod tests {
         assert!((now.0 - was.0).abs() < 60.0 && (now.1 - was.1).abs() < 0.5, "{was:?} {now:?}");
         let mut last = now;
         for _ in 0..200 {
-            s.step(1.0 / 175.0, |_| None);
+            s.step(1.0 / 175.0, |_| About::default());
             let at = s.eye("/c/5.cbz");
             assert!((at.0 - last.0).abs() < 40.0 && (at.1 - last.1).abs() < 20.0);
             last = at;
@@ -578,16 +616,16 @@ mod tests {
         let mut s = shelves(12);
         s.run(0.5);
         s.arrange(paths(12).split_off(10));
-        assert!(s.picture(|_| (0.0, false)).cards.len() == 12 && s.home(Path::new("/c/0.cbz")).is_none());
+        assert!(s.picture(|_| About::default()).cards.len() == 12 && s.home(Path::new("/c/0.cbz")).is_none());
         s.run(0.7);
-        assert_eq!((s.spots.len(), s.picture(|_| (0.0, false)).cards.len()), (2, 2));
+        assert_eq!((s.spots.len(), s.picture(|_| About::default()).cards.len()), (2, 2));
         s.arrange(paths(12));
-        s.step(0.01, |_| None);
+        s.step(0.01, |_| About::default());
         // They come one after the other.
-        let there = s.picture(|_| (0.0, false)).cards.iter().filter(|c| c.opacity == 1.0).count();
+        let there = s.picture(|_| About::default()).cards.iter().filter(|c| c.opacity == 1.0).count();
         assert!(there == 2);
         s.run(1.6);
-        assert!(s.picture(|_| (0.0, false)).cards.iter().all(|c| c.opacity == 1.0));
+        assert!(s.picture(|_| About::default()).cards.iter().all(|c| c.opacity == 1.0));
     }
 
     #[test]
@@ -637,17 +675,34 @@ mod tests {
         assert_eq!(s.thick(&path), 6.0);
         s.gone = vec![(path.clone(), 0.4)];
         s.pointer = Some((home.x + 5.0, home.y + 5.0));
-        let read = |p: &Path| (p == path).then(|| Record { page: 4, part: 0.5, ..Record::default() });
+        let about = |p: &Path| About { started: p == path, new: p != path, back: false };
         for _ in 0..200 {
-            s.step(1.0 / 175.0, read);
+            s.step(1.0 / 175.0, about);
         }
-        let p = s.picture(|_| (0.5, false));
-        assert!(p.cards.iter().any(|c| c.opacity == 0.0 && c.shadow == 0.4) && p.marks.len() == 2);
-        // It comes back, and its ribbon falls over the edge of the board.
+        let p = s.picture(about);
+        assert!(p.cards.iter().any(|c| c.opacity == 0.0 && c.shadow == 0.4 && c.tag == Tag::default()));
+        assert!(p.cards.iter().filter(|c| c.tag == Tag { new: 1.0, ribbon: 0.0 }).count() == 2);
+        // It comes back, and then its ribbon falls down.
         s.gone.clear();
         s.pointer = None;
-        s.step(0.05, read);
-        let m = s.picture(|_| (0.5, false)).marks.into_iter().find(|m| m.ribbon).unwrap();
-        assert!(m.on > 0.0 && m.on < 0.6);
+        s.step(0.05, about);
+        assert!(s.tag(&path).ribbon > 0.0 && s.tag(&path).ribbon < 0.6 && s.tag(&path).new == 0.0);
+    }
+
+    #[test]
+    fn the_covers_fill_the_window_until_the_user_chooses_a_size() {
+        let mut s = Shelves::new(None);
+        s.arrange(paths(26));
+        s.resize(3440.0, 1400.0, 62.0, 1.0);
+        assert!(s.high.at > 340.0 && s.columns() == 11 && s.visible(0) == (0..26));
+        s.resize(1180.0, 800.0, 62.0, 1.0);
+        assert!(s.high.at < 215.0);
+        s.grow(1.15);
+        let own = s.want;
+        s.resize(3440.0, 1400.0, 62.0, 1.0);
+        assert!(!s.fits && s.want == own);
+        s.fit_again();
+        s.run(1.0);
+        assert!(s.high.at > 340.0);
     }
 }

@@ -20,6 +20,17 @@ struct Rect {
 #[repr(C)]
 struct Callbacks([u8; 0]);
 
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    static kCTFontAttributeName: Ref;
+    static kCTForegroundColorFromContextAttributeName: Ref;
+    static kCTKernAttributeName: Ref;
+    fn CTFontCreateWithName(name: Ref, size: f64, how: Ref) -> Ref;
+    fn CTLineCreateWithAttributedString(text: Ref) -> Ref;
+    fn CTLineGetBoundsWithOptions(line: Ref, options: usize) -> Rect;
+    fn CTLineDraw(line: Ref, c: Ref);
+}
+
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
     static kCGImageSourceCreateThumbnailFromImageAlways: Ref;
@@ -54,6 +65,7 @@ unsafe extern "C" {
     fn CFDataCreateMutable(alloc: Ref, most: isize) -> Ref;
     fn CFDataGetLength(d: Ref) -> isize;
     fn CFDataGetBytePtr(d: Ref) -> *const u8;
+    fn CFAttributedStringCreate(alloc: Ref, text: Ref, how: Ref) -> Ref;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -68,6 +80,7 @@ unsafe extern "C" {
     fn CGContextSetRGBFillColor(c: Ref, r: f64, g: f64, b: f64, a: f64);
     fn CGContextFillRect(c: Ref, r: Rect);
     fn CGContextSetInterpolationQuality(c: Ref, quality: i32);
+    fn CGContextSetTextPosition(c: Ref, x: f64, y: f64);
 }
 
 /// A Core Foundation object that this owns.
@@ -174,6 +187,32 @@ impl Picture {
         let (w, h) = (self.size.w as usize, self.size.h as usize);
         let mut out = vec![0u8; w * h * 4];
         unsafe { self.draw(out.as_mut_ptr(), w, h, w * 4) }.then_some(out)
+    }
+}
+
+/// A word in white on black, with some room around its letters.
+pub fn word(text: &str, font: &str, size: f64, kern: f64) -> Option<(Vec<u8>, Size)> {
+    let string = |s: &str| CString::new(s).ok().and_then(|s| unsafe { Owned::new(CFStringCreateWithCString(null(), s.as_ptr(), UTF8)) });
+    unsafe {
+        let font = Owned::new(CTFontCreateWithName(string(font)?.0, size, null()))?;
+        let kern = Owned::new(CFNumberCreate(null(), FLOAT64, (&raw const kern).cast()))?;
+        let how = dictionary(&[(kCTFontAttributeName, font.0), (kCTForegroundColorFromContextAttributeName, kCFBooleanTrue), (kCTKernAttributeName, kern.0)])?;
+        let text = Owned::new(CFAttributedStringCreate(null(), string(text)?.0, how.0))?;
+        let line = Owned::new(CTLineCreateWithAttributedString(text.0))?;
+        // The real edges of the letters.
+        let b = CTLineGetBoundsWithOptions(line.0, 1 << 3);
+        // The smaller sizes of the picture must have black sides too.
+        let (edge, side) = (4.0, 28.0);
+        let (w, h) = ((b.w + side * 2.0).ceil() as usize, (b.h + edge * 2.0).ceil() as usize);
+        let mut px = vec![0u8; w * h * 4];
+        let space = Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceSRGB))?;
+        let c = Owned::new(CGBitmapContextCreate(px.as_mut_ptr().cast(), w, h, 8, w * 4, space.0, BGRX))?;
+        CGContextSetRGBFillColor(c.0, 1.0, 1.0, 1.0, 1.0);
+        CGContextSetTextPosition(c.0, side - b.x, edge - b.y);
+        CTLineDraw(line.0, c.0);
+        // The card reads the values as light.
+        px.iter_mut().for_each(|v| *v = ((*v as f32 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8);
+        Some((px, Size { w: w as u32, h: h as u32 }))
     }
 }
 

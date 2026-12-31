@@ -310,7 +310,7 @@ impl Strip {
                 let (x, y) = (p.x + x - (w - l.w) / 2.0, p.y + PAD + PAGE - h - 2.0 * lift);
                 self.sheet(&mut cards, &l.pages, &wide, [x, y, h], ring.clamp(0.0, 1.0), px);
                 if l.pages.iter().any(|m| r.marks.contains(m)) {
-                    marks.push(Mark { at: [x + w - 20.0, y - 3.0, 14.0, 26.0].map(|v| v * px), ribbon: true, on: 1.0, light: 1.0 });
+                    marks.push(Mark { at: [x + w - 20.0, y - 3.0, 14.0, 26.0].map(|v| v * px), on: 1.0 });
                 }
             }
             // How much of the pages is beyond each side.

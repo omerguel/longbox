@@ -5,6 +5,7 @@ use crate::picture::put;
 use coffee::json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Comic {
@@ -29,7 +30,7 @@ impl Record {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Store {
     pub sources: Vec<PathBuf>,
     pub hidden: BTreeSet<PathBuf>,
@@ -41,30 +42,22 @@ pub struct Store {
     pub panels: bool,
     /// Whether the strip of pages stays.
     pub strip: bool,
-    /// The height of a cover on the shelf.
-    pub high: f32,
+    /// When each comic came to the shelf, in seconds since 1970.
+    pub added: BTreeMap<PathBuf, u64>,
+    /// The height of a cover on the shelf, when the user has chosen one.
+    pub high: Option<f32>,
     /// The place and the size of the window.
     pub window: Option<[f32; 4]>,
 }
 
 /// The usual height of a cover, and the least and the most.
 pub const HIGH: f32 = 214.0;
-pub const LOW_MOST: (f32, f32) = (130.0, 380.0);
+pub const LOW_MOST: (f32, f32) = (130.0, 460.0);
+/// How long a comic that nobody has opened is new, in seconds.
+const NEW: u64 = 21 * 24 * 3600;
 
-impl Default for Store {
-    fn default() -> Store {
-        Store {
-            sources: Vec::new(),
-            hidden: BTreeSet::new(),
-            records: BTreeMap::new(),
-            shelf: Vec::new(),
-            single: false,
-            panels: false,
-            strip: false,
-            high: HIGH,
-            window: None,
-        }
-    }
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs())
 }
 
 /// Where the library is kept. `LONGBOX_DIR` moves it, for tests.
@@ -118,7 +111,9 @@ impl Store {
             single: yes(v, "single"),
             panels: yes(v, "panels"),
             strip: yes(v, "strip"),
-            high: number(v, "high").map_or(HIGH, |h| (h as f32).clamp(LOW_MOST.0, LOW_MOST.1)),
+            added: list(v.get("added")).iter().filter_map(|a| Some((PathBuf::from(a.get("path")?.as_str()?), a.get("at")?.as_f64()? as u64))).collect(),
+            // The first versions always wrote the usual height.
+            high: number(v, "high").map(|h| h as f32).filter(|&h| h != HIGH).map(|h| h.clamp(LOW_MOST.0, LOW_MOST.1)),
             window: window.try_into().ok(),
         }
     }
@@ -145,8 +140,11 @@ impl Store {
             ("single".into(), Value::Bool(self.single)),
             ("panels".into(), Value::Bool(self.panels)),
             ("strip".into(), Value::Bool(self.strip)),
-            ("high".into(), number(self.high)),
+            ("added".into(), Value::Array(self.added.iter().map(|(p, &at)| Value::Object(vec![("path".into(), path(p)), ("at".into(), Value::Number(at as f64))])).collect())),
         ];
+        if let Some(h) = self.high {
+            all.push(("high".into(), number(h)));
+        }
         if let Some(w) = self.window {
             all.push(("window".into(), Value::Array(w.map(number).to_vec())));
         }
@@ -165,7 +163,22 @@ impl Store {
         }
     }
 
+    /// Notes the time for the comics that have just come. True when there are some.
+    pub fn note(&mut self, comics: &[Comic], now: u64) -> bool {
+        let before = self.added.len();
+        for c in comics {
+            self.added.entry(c.path.clone()).or_insert(now);
+        }
+        self.added.len() > before
+    }
+
+    /// Whether a comic came a short time ago and nobody has opened it.
+    pub fn is_new(&self, path: &Path, now: u64) -> bool {
+        !self.records.contains_key(path) && self.added.get(path).is_some_and(|&at| now.saturating_sub(at) < NEW)
+    }
+
     pub fn remove(&mut self, path: &Path) {
+        self.added.remove(path);
         self.sources.retain(|s| s != path);
         self.hidden.insert(path.to_path_buf());
     }
@@ -236,10 +249,11 @@ mod tests {
     #[test]
     fn saves_and_loads() {
         let dir = std::env::temp_dir().join(format!("longbox-store-{}", std::process::id()));
-        let mut s = Store { single: true, panels: true, high: 180.0, window: Some([10.0, 20.5, 900.0, 700.0]), ..Store::default() };
+        let mut s = Store { single: true, panels: true, high: Some(180.0), window: Some([10.0, 20.5, 900.0, 700.0]), ..Store::default() };
         s.add(["/a/Böse \"1\".cbz".into(), "/b".into()]);
         s.remove(Path::new("/b/x.cbz"));
         s.shelf.push("/b/y.cbz".into());
+        s.added.insert("/b/y.cbz".into(), 1_800_000_000);
         s.records.insert("/b/y.cbz".into(), Record { page: 4, part: 0.25, read: true, marks: [2, 9].into(), back: true });
         s.save(&dir).unwrap();
         assert_eq!(Store::load(&dir), s);
@@ -259,6 +273,16 @@ mod tests {
         let s = Store::from_json(&Value::parse(old).unwrap());
         let r = &s.records[Path::new("/v/X-Men 043.cbz")];
         assert!(r.page == 6 && r.is_started() && r.marks.contains(&3) && !r.back);
-        assert!(s.single && !s.panels && s.high == HIGH && s.window.is_none() && s.sources.len() == 1);
+        assert!(s.single && !s.panels && s.high.is_none() && s.window.is_none() && s.sources.len() == 1);
+    }
+
+    #[test]
+    fn a_comic_is_new_until_somebody_opens_it() {
+        let mut s = Store::default();
+        let c = Comic { path: "/a/1.cbz".into(), title: "1".into() };
+        assert!(s.note(std::slice::from_ref(&c), 100) && !s.note(std::slice::from_ref(&c), 900));
+        assert!(s.is_new(&c.path, 1000) && !s.is_new(&c.path, 100 + NEW) && !s.is_new(Path::new("/a/2.cbz"), 1000));
+        s.records.insert(c.path.clone(), Record::default());
+        assert!(!s.is_new(&c.path, 1000));
     }
 }
