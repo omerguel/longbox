@@ -742,7 +742,7 @@ impl Reader {
         }
         spreads.extend(self.book.leaves.iter().flat_map(|l| [l.lo, l.hi]));
         spreads.extend(self.view.beside.iter().map(|b| b.spread));
-        spreads.extend(self.hint.map(|p| self.spread_of(p)));
+        spreads.extend(self.hint.or(self.goes_to()).map(|p| self.spread_of(p)));
         spreads.extend([now + 1, now.saturating_sub(1), now + 2]);
         let mut want: Vec<usize> = Vec::new();
         // The way back to the shelf needs the cover.

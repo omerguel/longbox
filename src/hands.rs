@@ -37,9 +37,6 @@ pub struct Hand {
     moved: bool,
     /// Whether it moves a zoomed page.
     pub(crate) pans: bool,
-    /// How fast it moves, in points for each second.
-    vx: f32,
-    vy: f32,
     /// The place of the book for it in the last step.
     under: Option<Place>,
 }
@@ -136,16 +133,14 @@ impl Reader {
             Hands::Down { x, y, time } => {
                 // The end of the last press can be lost.
                 self.let_go();
-                self.press(Hand { x, y, x0: x, y0: y, last: time, holds: false, moved: false, pans: false, vx: 0.0, vy: 0.0, under: None });
+                self.press(Hand { x, y, x0: x, y0: y, last: time, holds: false, moved: false, pans: false, under: None });
             }
             Hands::Move { x, y, time } => self.hand_moves(x, y, time),
             Hands::Up { time } => {
                 let Some(hand) = self.hand.take() else { return };
                 let (way, up) = (hand.x - hand.x0, hand.y - hand.y0);
                 if hand.pans {
-                    if hand.moved {
-                        self.zoom_release(hand.vx, hand.vy);
-                    }
+                    // The page stays where the hand has put it.
                 } else if hand.holds {
                     self.book.drop(if time - hand.last > REST { Drop::Rested } else { Drop::Free });
                 } else if !hand.moved {
@@ -363,11 +358,6 @@ impl Reader {
                 self.tap = None;
             }
             self.zoom_drag(way, lift);
-            if dt > 0.0 {
-                let k = 1.0 - (-dt * 30.0).exp();
-                hand.vx += (way / dt - hand.vx) * k;
-                hand.vy += (lift / dt - hand.vy) * k;
-            }
             self.hand = Some(hand);
             return;
         }

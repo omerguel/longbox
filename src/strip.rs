@@ -182,7 +182,7 @@ impl Strip {
         self.fill(r);
         let p = self.place(r);
         self.roll.fit(self.wide - p.w, p.w);
-        let page = if r.has_start() { r.start } else { r.page() };
+        let page = r.goes_to().unwrap_or(r.page());
         let at = self.leaflet_of(page);
         if at != self.at || !shows {
             let comes = self.at.is_none() || r.foot.at == 0.0;

@@ -229,6 +229,14 @@ fn main() {
             let near = t.app().reader.lens.at;
             key(&mut t, "key-Farther");
             assert!(t.app().reader.lens.at < near && t.app().reader.lens.at > 1.0);
+            // A jump from a zoomed page goes to the whole book first. The handle does not wait for that.
+            app.update(t.d.cx(), |a, cx| a.go(0, cx));
+            t.d.perf(1, Drive::Render);
+            let a = t.app();
+            assert!(!a.reader.lens.is_whole() && a.display().ends[0] == "1" && a.display().track == Some(0.0));
+            t.rest();
+            assert_eq!(t.at(), (0, 5));
+            key(&mut t, "key-Nearer");
             key(&mut t, "key-Whole");
             assert!(t.app().reader.lens.is_whole() && !t.app().can(longbox::chrome::Key::Whole));
             t.key("end");

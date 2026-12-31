@@ -918,9 +918,12 @@ fn the_zoomed_page_never_leaves_its_limits() {
     r.hands(Hands::Down { x: 600.0, y: 400.0, time: 0.0 });
     r.hands(Hands::Move { x: 2000.0, y: -1000.0, time: 0.1 });
     r.run(6.5, 0.3);
-    r.hands(Hands::Up { time: 0.2 });
-    r.run(7.0, 1.0);
-    inside(&r);
+    r.hands(Hands::Up { time: 0.1 });
+    // It does not swing over the limit at any time.
+    for i in 0..60 {
+        r.run(7.0 + i as f64 * 0.01, 0.01);
+        inside(&r);
+    }
     // One page is smaller than the window in width at 2x, and lies in the middle there.
     r.hands(Hands::Whole);
     r.run(9.0, 1.0);
@@ -940,11 +943,12 @@ fn a_drag_and_two_fingers_move_the_zoomed_page_and_take_no_page() {
     let a = r.book_place();
     r.hands(Hands::Down { x: 700.0, y: 400.0, time: 0.0 });
     r.hands(Hands::Move { x: 650.0, y: 430.0, time: 0.05 });
-    r.run(6.5, 0.2);
-    r.hands(Hands::Up { time: 0.1 });
-    r.run(7.0, 1.0);
     let b = r.book_place();
-    assert!(!r.book.is_held() && b.x < a.x && b.y > a.y);
+    r.hands(Hands::Up { time: 0.06 });
+    r.run(7.0, 1.0);
+    // The page goes with the hand and stays where it lets it go, also after a fast drag.
+    assert!(!r.book.is_held() && r.book_place() == b);
+    assert!((b.x - a.x + 50.0).abs() < 0.01 && (b.y - a.y - 30.0).abs() < 0.01);
     // Two fingers go in both directions and macOS keeps them going.
     r.swipes(9.0, 10, -12.0, 9.0, Phase::End);
     let c = r.book_place();

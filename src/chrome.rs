@@ -295,11 +295,6 @@ fn paint_handle(c: &mut Canvas, at: Point, size: f32, near: f32, held: f32, awak
     let (w, h) = (21.0 * k, 15.0 * k);
     let b = Rect::new(at.x - w / 2.0, at.y - h / 2.0, w, h);
     let r = 4.5 * k;
-    // Its shadow falls down. In the hand it is higher above the glass.
-    for (by, a) in [(3.0, 0.07), (2.0, 0.10), (1.0, 0.15), (0.0, 0.22)] {
-        let by = by + 1.2 * held;
-        c.rounded(Rect::new(b.x - by, b.y - by + 1.5 + 1.2 * held, b.w + by * 2.0, b.h + by * 2.0), r + by, shade(a * size));
-    }
     c.rect_gradient(b, r, &down(&[(0.0, mix(0x96989c, 0x6e7176, awake)), (1.0, mix(0x7d8085, 0x3a3d42, awake))]));
     let f = inset(b, 1.0);
     let lit = 0.5 * near;

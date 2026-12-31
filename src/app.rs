@@ -675,7 +675,7 @@ impl App {
         self.rests += dt;
         let r = &self.reader;
         let page = self.page_on_track(part);
-        let here = if r.has_start() { r.spread_of(r.start) } else { r.book.spread() };
+        let here = r.goes_to().map_or(r.book.spread(), |p| r.spread_of(p));
         // The pages that show already need no small picture.
         self.peek = (self.rests > 0.12 && r.spread_of(page) != here).then_some(Scrub { part, x, page });
         self.rests <= 0.12
@@ -687,13 +687,13 @@ impl App {
         if r.is_open() {
             let n = r.count;
             // The page that a hand points at, or the one that the book goes to, or the one that shows.
-            let goes = self.scrub.or(self.peek).map(|s| s.page).or(r.has_start().then_some(r.start));
+            let goes = self.scrub.or(self.peek).map(|s| s.page).or(r.goes_to());
             let here = match (goes, self.strip.hot(r)) {
                 (Some(p), _) if n > 0 => r.label_of(&r.pages_of(r.spread_of(p))),
                 (_, Some(pages)) => r.label_of(pages),
                 _ => r.numbers(),
             };
-            let at = if r.has_start() { r.start } else { r.page() };
+            let at = r.goes_to().unwrap_or(r.page());
             return Display {
                 title: self.title_of(&r.path),
                 track: Some(self.scrub.map_or(self.place_on_track(at), |s| s.part)),

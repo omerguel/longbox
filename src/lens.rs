@@ -21,8 +21,7 @@ const PART: f32 = 0.85;
 const NEARLY: f32 = 1.1;
 /// The zoom at which fingers that pinch the whole book put it back on the shelf.
 const AWAY: f32 = 0.86;
-/// How far a fast hand goes on after it lets the page go, in seconds, and how near a double click is.
-const GLIDE: f32 = 0.12;
+/// How near the two clicks of a double click are, in seconds and in points.
 const TAP: f64 = 0.35;
 const TAP_FAR: f32 = 24.0;
 
@@ -199,6 +198,14 @@ impl Reader {
             (size.w > 0).then(|| SHARP * size.w as f32 * fit(size, face.part, form, self.single)[2] / (f.w * self.scale))
         });
         near.reduce(f32::min).unwrap_or(LEAST).max(LEAST)
+    }
+
+    /// The page that the book goes to next, when it still waits for its pictures or for the whole book.
+    pub fn goes_to(&self) -> Option<usize> {
+        match self.lens.after {
+            After::Go(page) => Some(page),
+            _ => self.has_start().then_some(self.start),
+        }
     }
 
     /// Whether the user can go farther away from the page, and nearer to it.
@@ -478,24 +485,13 @@ impl Reader {
         }
     }
 
-    /// The mouse drags the page while it is zoomed. It stays inside its limits.
+    /// The mouse drags the page while it is zoomed. It stays inside its limits, and where the hand lets it
+    /// go.
     pub(crate) fn zoom_drag(&mut self, dx: f32, dy: f32) {
         if self.can_pan() {
             (self.lens.x, self.lens.y) = self.clamp_pan(self.lens.at, self.lens.x + dx, self.lens.y + dy);
             self.lens.stay();
             self.lens.after = After::None;
-        }
-    }
-
-    /// Lets the page go after a fast drag, with a short glide.
-    pub(crate) fn zoom_release(&mut self, vx: f32, vy: f32) {
-        if self.can_pan() {
-            let l = self.lens;
-            let (x, y) = self.clamp_pan(l.at, l.x + vx * GLIDE, l.y + vy * GLIDE);
-            self.send_lens(l.goal, x, y);
-            if !self.still {
-                (self.lens.vx, self.lens.vy) = (vx, vy);
-            }
         }
     }
 
