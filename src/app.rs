@@ -15,7 +15,7 @@ use crate::sel;
 use crate::sheet::Sheet;
 use crate::shelf::Shelves;
 use crate::store::{self, Comic, Record, Store};
-use crate::strip::{PAGE, Scrub, Strip};
+use crate::strip::{SMALL, Scrub, Strip};
 use coffee::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -722,13 +722,13 @@ impl App {
             }
         }
         let Some((_, a)) = self.archive.as_ref().filter(|a| a.0 == id) else { return };
-        let high = (PAGE * 2.0 * self.scale) as u32;
+        let high = SMALL * self.scale;
         for n in self.strip.wants(&self.reader, THUMBS) {
             let (a, gpu) = (a.clone(), self.gpu.clone());
             let work = move || {
                 let bytes = a.read(n)?;
                 let size = picture::size(&bytes)?;
-                let longest = (high as f32 * (size.w as f32 / size.h as f32).max(1.0)) as u32;
+                let longest = (high * (size.w as f32 / size.h as f32).max(1.0)) as u32;
                 let p = Picture::read(&bytes, longest)?;
                 gpu?.keep(&p.pixels()?, p.size.w, p.size.h)
             };

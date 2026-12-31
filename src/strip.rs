@@ -7,9 +7,10 @@ use crate::press::{Card, Mark, Plate, Texture};
 use crate::reader::{FOOT, Place, Reader};
 use std::collections::{HashMap, HashSet};
 
-/// The height of a page in the strip and in the bubble.
-pub const PAGE: f32 = 90.0;
+/// The height of a page in the strip and in the bubble, and of the small picture for both.
+const PAGE: f32 = 90.0;
 const LARGE: f32 = 172.0;
+pub const SMALL: f32 = 260.0;
 /// The space around the pages, between two of them, and below the strip.
 const PAD: f32 = 14.0;
 const SPACE: f32 = 13.0;
@@ -20,7 +21,7 @@ const NEAR: f32 = 54.0;
 const STAYS: f32 = 0.30;
 /// How far beside the strip the pictures are made, in widths of the strip, and how many stay.
 const AHEAD: f32 = 1.5;
-const KEEP: usize = 500;
+const KEEP: usize = 300;
 
 /// The pages that show together, as one thing in the strip.
 #[derive(Clone, Debug, PartialEq)]
