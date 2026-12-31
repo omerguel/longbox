@@ -52,8 +52,9 @@ pub struct Lens {
     gy: f32,
     vx: f32,
     vy: f32,
-    /// Whether the fingers hold the lens directly.
+    /// Whether the fingers hold the lens directly, and whether they began at the whole book.
     held: bool,
+    whole: bool,
     /// An action that waits for the lens to be back at the whole book.
     after: After,
     /// Whether the fingers have put the book away.
@@ -62,7 +63,7 @@ pub struct Lens {
 
 impl Default for Lens {
     fn default() -> Lens {
-        Lens { at: 1.0, goal: 1.0, v: 0.0, x: 0.0, y: 0.0, gx: 0.0, gy: 0.0, vx: 0.0, vy: 0.0, held: false, after: After::None, closes: false }
+        Lens { at: 1.0, goal: 1.0, v: 0.0, x: 0.0, y: 0.0, gx: 0.0, gy: 0.0, vx: 0.0, vy: 0.0, held: false, whole: false, after: After::None, closes: false }
     }
 }
 
@@ -347,6 +348,9 @@ impl Reader {
         let mut l = self.lens;
         match phase {
             Phase::Start | Phase::Move => {
+                if !l.held {
+                    l.whole = l.at < 1.02;
+                }
                 l.held = true;
                 l.after = After::None;
                 l.v = 0.0;
@@ -360,7 +364,7 @@ impl Reader {
             }
             Phase::End | Phase::Stop => {
                 l.held = false;
-                l.closes = phase == Phase::End && l.at < AWAY;
+                l.closes = phase == Phase::End && l.whole && l.at < AWAY;
                 l.goal = if l.at < NEARLY { 1.0 } else { l.at.min(most) };
                 (l.gx, l.gy) = self.clamp_pan(l.goal, l.x, l.y);
                 if self.still {

@@ -881,9 +881,15 @@ fn the_fingers_pinch_the_page_about_the_pointer_and_give_way_outside() {
     r.hands(Hands::Pinch { x: 500.0, y: 400.0, by: 0.0, phase: Phase::End });
     r.run(13.0, 2.0);
     assert_eq!(r.lens.at, most);
-    // Below the whole book it goes only a little, and comes back.
-    r.hands(Hands::Whole);
+    // Fingers that come all the way from there stop at the whole book.
+    for i in 0..14 {
+        r.hands(Hands::Pinch { x, y, by: -0.3, phase: if i == 0 { Phase::Start } else { Phase::Move } });
+    }
+    assert!(r.lens.at < 0.86);
+    r.hands(Hands::Pinch { x, y, by: 0.0, phase: Phase::End });
+    assert!(!r.lens.closes);
     r.run(7.0, 2.0);
+    // Below the whole book it goes only a little, and comes back.
     r.hands(Hands::Pinch { x, y, by: -0.3, phase: Phase::Start });
     assert!(r.lens.at < 1.0 && r.lens.at > 0.86);
     r.hands(Hands::Pinch { x, y, by: 0.0, phase: Phase::End });
