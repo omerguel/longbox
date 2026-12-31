@@ -19,11 +19,12 @@ use crate::strip::{PAGE, Scrub, Strip};
 use coffee::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How many covers and small pages the threads read at the same time, and how many covers stay.
-const COVERS: usize = 4;
+const COVERS: usize = 6;
 const THUMBS: usize = 2;
 const KEEP: usize = 240;
 /// The time in which a book that is read goes off the table, in seconds.
@@ -44,6 +45,8 @@ pub struct App {
     /// A book that goes off the table while the next one comes.
     parting: Option<(Stage, Glide)>,
     pub loading: HashSet<PathBuf>,
+    /// The covers that threads read while the system makes the window.
+    early: Option<Receiver<(PathBuf, Cover)>>,
 
     gpu: Option<Gpu>,
     press: Option<Press>,
@@ -116,6 +119,7 @@ impl App {
             archive: None,
             parting: None,
             loading: HashSet::new(),
+            early: None,
             gpu: press.as_ref().map(|p| p.gpu.clone()),
             press,
             sheet: None,
@@ -567,13 +571,52 @@ impl App {
 
     // The threads
 
+    /// Starts to read the covers that show first in a window of this size. Only the ones whose small
+    /// pictures are on the disk.
+    fn read_early(&mut self, w: f32, h: f32, scale: f32) {
+        let Some(gpu) = self.gpu.clone() else { return };
+        self.shelves.resize(w, h, TOOLBAR, scale);
+        let jobs: Vec<PathBuf> = self.shelves.order()[self.shelves.visible(1)].to_vec();
+        let (jobs, high) = (Arc::new(Mutex::new(jobs.into_iter())), self.cover_high(scale) * 1.25);
+        let (give, take) = channel();
+        for _ in 0..COVERS {
+            let (jobs, give, gpu) = (jobs.clone(), give.clone(), gpu.clone());
+            std::thread::spawn(move || {
+                let dir = covers::dir();
+                loop {
+                    let Some(path) = jobs.lock().unwrap().next() else { return };
+                    if let Some(cover) = covers::kept(&path, &dir, Some(&gpu), high)
+                        && give.send((path, cover)).is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+        self.early = Some(take);
+    }
+
+    /// Takes the covers from the start. It waits only a moment for the last ones.
+    fn take_early(&mut self) {
+        let Some(all) = self.early.take() else { return };
+        let until = Instant::now() + Duration::from_millis(50);
+        while let Ok((path, cover)) = all.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            self.shelves.take(&path, Some(cover));
+        }
+    }
+
+    /// The height in pixels that a cover needs now.
+    fn cover_high(&self, scale: f32) -> f32 {
+        (self.shelves.want * scale).min(720.0)
+    }
+
     /// Reads the covers that show and some shelves around them, the ones that show first.
     fn load_covers(&mut self, cx: &mut Cx) {
         if self.shelves.order().is_empty() || self.reader.cover_up() >= 1.0 {
             return;
         }
         self.shelves.forget(KEEP);
-        let need = (self.shelves.want * self.scale).min(720.0);
+        let need = self.cover_high(self.scale);
         for n in self.shelves.visible(0).chain(self.shelves.visible(2)) {
             if self.loading.len() >= COVERS {
                 return;
@@ -1067,6 +1110,7 @@ fn read_page(a: &Archive, n: usize, gpu: Option<&Gpu>, finds: bool) -> Option<(P
 
 impl View for App {
     fn render(&mut self, cx: &mut Cx) -> Node {
+        self.take_early();
         let period = self.period(cx);
         self.dt = self.clock.tick(unsafe { CACurrentMediaTime() }, period);
         self.now = if self.clock.fixed.is_some() { self.now + self.dt as f64 } else { unsafe { CACurrentMediaTime() } };
@@ -1258,11 +1302,16 @@ pub fn setup(cx: &mut Cx) -> Entity<App> {
         // A test lays the pictures of the card below this window.
         window = window.transparent();
     }
-    window = match app.read(cx).store.window.filter(|f| on_a_screen(*f)) {
-        Some([x, y, w, h]) => window.position(x, y).size(w, h),
-        None => window.size(1180, 800),
+    let place = app.read(cx).store.window.and_then(|f| Some((f, scale_at(f)?)));
+    let (w, h, scale) = match place {
+        Some(([x, y, w, h], scale)) => {
+            window = window.position(x, y);
+            (w, h, scale)
+        }
+        None => (1180.0, 800.0, 2.0),
     };
-    cx.window(window, app);
+    app.update(cx, |this, _| this.read_early(w, h, scale));
+    cx.window(window.size(w, h), app);
     app.update(cx, |this, cx| this.scan(cx));
     let old = covers::dir();
     cx.spawn_app(move || covers::trim(&old), |_, _| {});
@@ -1303,19 +1352,23 @@ fn file_path(url: &str) -> Option<PathBuf> {
     Some(std::ffi::OsString::from_vec(out).into())
 }
 
-/// Whether the toolbar of a window at this place is on one of the displays. `f` counts from the upper
-/// left corner of the main one.
-fn on_a_screen([x, y, w, _]: [f32; 4]) -> bool {
+/// The pixels of a point on the display that shows the toolbar of a window at this place. None when no
+/// display does. `f` counts from the upper left corner of the main one.
+fn scale_at([x, y, w, _]: [f32; 4]) -> Option<f32> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Area([f64; 4]);
     pool(|| unsafe {
         let all: Id = send(class(c"NSScreen"), sel!("screens"), ());
         let n: usize = send(all, sel!("count"), ());
-        let areas: Vec<[f64; 4]> = (0..n).map(|i| send::<Area, _>(send::<Id, _>(all, sel!("objectAtIndex:"), (i,)), sel!("frame"), ()).0).collect();
-        let Some(main) = areas.first().copied() else { return false };
-        let (mid, top) = ((x + w / 2.0) as f64, main[3] - (y as f64 + 20.0));
-        areas.iter().any(|a| (a[0]..a[0] + a[2]).contains(&mid) && (a[1]..a[1] + a[3]).contains(&top))
+        let screens: Vec<Id> = (0..n).map(|i| send(all, sel!("objectAtIndex:"), (i,))).collect();
+        let area = |s: Id| send::<Area, _>(s, sel!("frame"), ()).0;
+        let (mid, top) = ((x + w / 2.0) as f64, area(*screens.first()?)[3] - (y as f64 + 20.0));
+        let on = screens.into_iter().find(|&s| {
+            let a = area(s);
+            (a[0]..a[0] + a[2]).contains(&mid) && (a[1]..a[1] + a[3]).contains(&top)
+        })?;
+        Some(send::<f64, _>(on, sel!("backingScaleFactor"), ()) as f32)
     })
 }
 

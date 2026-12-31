@@ -83,6 +83,8 @@ pub struct Shelves {
     glow: Spring,
     /// Whether the shelf had comics before. The first ones are there at once.
     filled: bool,
+    /// Whether somebody has seen it.
+    seen: bool,
 }
 
 impl Default for Shelves {
@@ -106,6 +108,7 @@ impl Default for Shelves {
             takes: false,
             glow: Spring::default(),
             filled: false,
+            seen: false,
         }
     }
 }
@@ -327,6 +330,9 @@ impl Shelves {
 
     /// Takes a cover that a thread has read.
     pub fn take(&mut self, path: &Path, cover: Option<Cover>) {
+        if let Some(s) = self.spots.get_mut(path).filter(|_| !self.seen && cover.as_ref().is_some_and(|c| c.texture.is_some())) {
+            s.mix = Spring::rest(1.0);
+        }
         self.covers.insert(path.to_path_buf(), cover);
     }
 
@@ -350,6 +356,7 @@ impl Shelves {
             }
             s.go(goal, k, near, dt)
         };
+        self.seen = true;
         let mut moves = self.roll.step(dt);
         if self.high.at != self.want || self.high.v != 0.0 {
             // The part of the shelves that shows stays the same.

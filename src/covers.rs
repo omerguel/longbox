@@ -81,6 +81,21 @@ impl Kept {
         let paper = paper_of(&px, small.size.w as usize, small.size.h as usize);
         Some(Kept { pages: a.count() as u32, size, paper, bytes: pack(&px, small.size, Kind::Jpeg)? })
     }
+
+    fn cover(self, gpu: Option<&Gpu>, high: f32) -> Cover {
+        let texture = gpu.and_then(|g| {
+            let form = self.size.w as f32 / self.size.h.max(1) as f32;
+            let longest = (high * form.max(1.0)).ceil() as u32;
+            let p = Picture::read(&self.bytes, longest)?;
+            g.keep(&p.pixels()?, p.size.w, p.size.h)
+        });
+        Cover { texture, size: self.size, paper: self.paper, pages: self.pages as usize }
+    }
+}
+
+/// The cover of a comic, when its small picture is on the disk already.
+pub fn kept(path: &Path, dir: &Path, gpu: Option<&Gpu>, high: f32) -> Option<Cover> {
+    Some(Kept::read(&dir.join(name_of(path)?))?.cover(gpu, high))
 }
 
 /// The cover of a comic, about `high` pixels high. None when the comic has none.
@@ -93,13 +108,7 @@ pub fn load(path: &Path, dir: &Path, gpu: Option<&Gpu>, high: f32) -> Option<Cov
         }
         Some(k)
     })?;
-    let texture = gpu.and_then(|g| {
-        let form = kept.size.w as f32 / kept.size.h.max(1) as f32;
-        let longest = (high * form.max(1.0)).ceil() as u32;
-        let p = Picture::read(&kept.bytes, longest)?;
-        g.keep(&p.pixels()?, p.size.w, p.size.h)
-    });
-    Some(Cover { texture, size: kept.size, paper: kept.paper, pages: kept.pages as usize })
+    Some(kept.cover(gpu, high))
 }
 
 /// Takes the oldest covers from the disk when there are too many.
