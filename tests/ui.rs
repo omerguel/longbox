@@ -223,6 +223,17 @@ fn main() {
             assert!(t.app().reader.is_open() && t.app().reader.fly.at == 1.0);
             t.key("escape");
 
+            // Another comic opens while the last one still flies back.
+            t.open(saga.clone());
+            app.update(t.d.cx(), |a, cx| a.close(cx));
+            t.d.perf(6, Drive::Render);
+            let akira = shelf.join("Akira 001.cbt");
+            t.open(akira.clone());
+            let a = t.app();
+            assert!(a.reader.path == akira && a.reader.is_open() && a.shelves.gone.len() == 1);
+            t.key("escape");
+            assert!(t.app().shelves.gone.is_empty());
+
             app.update(t.d.cx(), |a, cx| a.open(shelf.join("Broken.cbz"), cx));
             t.until("a broken file", |a| a.reader.show == Stand::Off);
 

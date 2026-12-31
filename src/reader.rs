@@ -258,6 +258,18 @@ impl Reader {
         home.map(|c| if self.backwards { Place { x: self.w - c.x - c.w, ..c } } else { c })
     }
 
+    /// Changes the place of the cover while the book is on its way back to it.
+    pub fn move_home(&mut self, home: Option<Place>) {
+        if home.is_some() && self.show == Stand::On && self.fly.goal <= 0.0 {
+            self.home = self.home_place(home);
+        }
+    }
+
+    /// A reader for another comic, while this one still puts its book back.
+    pub fn after(&self) -> Reader {
+        Reader { still: self.still, id: self.id + 1, ..Reader::new(self.w, self.h, self.top, self.scale) }
+    }
+
     /// The hand has left the cover.
     pub fn untouch(&mut self) {
         if self.show == Stand::Wait && !self.go {
@@ -268,7 +280,7 @@ impl Reader {
     /// Ends the reader.
     pub fn leave(&mut self) {
         // The next number makes the results that still come old.
-        *self = Reader { still: self.still, id: self.id + 1, ..Reader::new(self.w, self.h, self.top, self.scale) };
+        *self = self.after();
     }
 
     /// Whether the user reads, and is not on the way back to the shelf.

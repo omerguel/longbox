@@ -17,7 +17,7 @@ use crate::shelf::Shelves;
 use crate::store::{self, Comic, Record, Store};
 use crate::strip::{PAGE, Scrub, Strip};
 use coffee::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -35,6 +35,7 @@ pub struct App {
     pub dir: PathBuf,
     pub store: Store,
     pub comics: Vec<Comic>,
+    titles: HashMap<PathBuf, String>,
     pub query: String,
     /// Whether the folders have been read.
     pub scanned: bool,
@@ -43,8 +44,10 @@ pub struct App {
     pub strip: Strip,
     /// The files of the open comic, for the reader with this number.
     archive: Option<(u64, Arc<Archive>)>,
-    /// A book that goes off the table while the next one comes.
-    parting: Option<(Stage, Glide)>,
+    /// Books that go off the table while the next one comes, and books that still fly back to the shelf
+    /// while somebody takes another one.
+    parting: Vec<(Stage, Glide)>,
+    landing: Vec<Reader>,
     pub loading: HashSet<PathBuf>,
     /// The covers that threads read while the system makes the window.
     early: Option<Receiver<(PathBuf, Cover)>>,
@@ -112,13 +115,15 @@ impl App {
         let store = Store::load(&dir);
         let mut app = App {
             comics: store::sorted(store.shelf.iter().cloned()),
+            titles: HashMap::new(),
             query: String::new(),
             scanned: false,
             shelves: Shelves::new(store.high),
             reader: Reader::default(),
             strip: Strip::default(),
             archive: None,
-            parting: None,
+            parting: Vec::new(),
+            landing: Vec::new(),
             loading: HashSet::new(),
             early: None,
             gpu: press.as_ref().map(|p| p.gpu.clone()),
@@ -156,6 +161,7 @@ impl App {
             store,
             dir,
         };
+        app.name_all();
         app.filter();
         app
     }
@@ -168,6 +174,7 @@ impl App {
             this.scanned = true;
             if this.comics != comics {
                 this.comics = comics;
+                this.name_all();
                 this.store.shelf = this.comics.iter().map(|c| c.path.clone()).collect();
                 this.filter();
                 this.changed(cx);
@@ -176,6 +183,10 @@ impl App {
                 this.open(path, cx);
             }
         });
+    }
+
+    fn name_all(&mut self) {
+        self.titles = self.comics.iter().map(|c| (c.path.clone(), c.title.clone())).collect();
     }
 
     fn filter(&mut self) {
@@ -190,7 +201,7 @@ impl App {
         }
     }
 
-    pub fn set_query(&mut self, query: String, _cx: &mut Cx) {
+    pub fn set_query(&mut self, query: String) {
         if self.query != query {
             self.query = query;
             self.filter();
@@ -216,7 +227,7 @@ impl App {
     }
 
     fn title_of(&self, path: &Path) -> String {
-        self.comics.iter().find(|c| c.path == *path).map_or_else(|| store::title(path), |c| c.title.clone())
+        self.titles.get(path).cloned().unwrap_or_else(|| store::title(path))
     }
 
     fn menu(&mut self, path: PathBuf, cx: &mut Cx) {
@@ -258,10 +269,27 @@ impl App {
         (if r.read { 0 } else { r.page }, r.marks, pic)
     }
 
+    /// Whether the book of this comic still flies back to the shelf.
+    fn lands(&self, path: &Path) -> bool {
+        self.landing.iter().any(|r| r.path == *path)
+    }
+
+    /// How much of the shelf the table hides.
+    fn up(&self) -> f32 {
+        self.landing.iter().map(Reader::cover_up).fold(self.reader.cover_up(), f32::max)
+    }
+
     /// Starts to read a comic while the button is still down on its cover.
     fn touch(&mut self, path: &Path) {
-        if self.reader.show == Stand::Wait && self.reader.path == *path || self.reader.is_open() {
+        let r = &self.reader;
+        // The book on its way back to this place can turn around later.
+        if r.is_open() || r.show != Stand::Off && r.path == *path || self.lands(path) {
             return;
+        }
+        if r.show == Stand::On {
+            // Another book is on its way back. It goes on alone.
+            let next = r.after();
+            self.landing.push(std::mem::replace(&mut self.reader, next));
         }
         let (start, marks, cover) = self.known(path);
         self.reader.touch(path, self.ways(path), start, marks, cover);
@@ -283,8 +311,12 @@ impl App {
             }
             return;
         }
+        if self.lands(&path) {
+            return;
+        }
         // A book that is on its way back turns around.
         if self.reader.path == path && self.reader.back_open() {
+            self.fit_menus(cx);
             return;
         }
         self.still = reduce_motion();
@@ -311,7 +343,7 @@ impl App {
             let mut way = Glide::default();
             way.send(1.0, PART, 0.6);
             let stage = Stage { leaves: Vec::new(), dim: 0.0, rim: 0.0, ..self.reader.stage() };
-            self.parting = Some((stage, way));
+            self.parting.push((stage, way));
         }
         let (start, marks, cover) = self.known(&path);
         self.reader.follow(&path, self.ways(&path), start, marks, cover);
@@ -625,7 +657,7 @@ impl App {
 
     /// Reads the covers that show and some shelves around them, the ones that show first.
     fn load_covers(&mut self, cx: &mut Cx) {
-        if self.shelves.order().is_empty() || self.reader.cover_up() >= 1.0 {
+        if self.shelves.order().is_empty() || self.up() >= 1.0 {
             return;
         }
         self.shelves.forget(KEEP);
@@ -730,16 +762,22 @@ impl App {
         if r.show != Stand::Off {
             moves |= self.strip.step(dt, r, self.scrub);
         }
-        if let Some((_, way)) = &mut self.parting {
+        moves |= !self.parting.is_empty() || !self.landing.is_empty();
+        self.parting.retain_mut(|(_, way)| {
             way.step(dt);
-            moves = true;
-            if way.is_done() {
-                self.parting = None;
-            }
-        }
-        let shown = self.reader.show == Stand::On;
-        self.shelves.gone = shown.then(|| (self.reader.path.clone(), 1.0 - smoothstep(0.0, 0.3, self.reader.fly.at)));
-        if self.reader.cover_up() < 1.0 {
+            !way.is_done()
+        });
+        // The shelf can roll while a book flies back.
+        self.reader.move_home(self.shelves.home(&self.reader.path));
+        self.landing.retain_mut(|r| {
+            r.move_home(self.shelves.home(&r.path));
+            r.step(dt, self.now, true);
+            r.show == Stand::On
+        });
+        let out = self.landing.iter().chain([&self.reader]).filter(|r| r.show == Stand::On);
+        self.shelves.gone = out.map(|r| (r.path.clone(), 1.0 - smoothstep(0.0, 0.3, r.fly.at))).collect();
+        self.shelves.covered = self.reader.is_open();
+        if self.up() < 1.0 {
             let records = &self.store.records;
             moves |= self.shelves.step(dt, |p| records.get(p).cloned());
         }
@@ -753,18 +791,15 @@ impl App {
 
     /// The whole picture below the toolbar.
     pub fn frame(&self) -> Frame {
-        let (px, r) = (self.scale, &self.reader);
-        let up = r.cover_up();
+        let (px, r, up) = (self.scale, &self.reader, self.up());
         let records = &self.store.records;
         let mut beside = r.stages_beside();
-        if let Some((stage, way)) = &self.parting {
+        beside.extend(self.landing.iter().map(Reader::stage));
+        beside.extend(self.parting.iter().map(|(stage, way)| {
             // It goes to the side of the pages that are read.
-            let mut s = stage.clone();
-            let far = (r.w * px * 0.5 + s.page_w * 1.4) * way.at;
-            (s.spine, s.axis) = (s.spine - far, s.axis - far);
-            s.tilt = -0.16 * way.at;
-            beside.push(s);
-        }
+            let far = (r.w * px * 0.5 + stage.page_w * 1.4) * way.at;
+            Stage { spine: stage.spine - far, axis: stage.axis - far, tilt: -0.16 * way.at, ..stage.clone() }
+        }));
         Frame {
             w: (self.size.w * px).round() as u32,
             h: (self.size.h * px).round() as u32,
@@ -789,7 +824,7 @@ impl App {
         if press.draw(&frame, sheet) {
             self.drawn = Some(frame);
         } else {
-            // The display holds all slates, so the next frame shows it.
+            // The next frame tries it again.
             self.moves = true;
         }
     }
@@ -800,10 +835,6 @@ impl App {
         self.press.as_mut()?.shot(&frame)
     }
 
-    pub fn cost(&mut self, f: &Frame) -> f64 {
-        self.press.as_mut().map_or(0.0, |p| p.cost(f, 60))
-    }
-
     /// Reads the size and the state of the window.
     fn measure(&mut self, cx: &mut Cx) {
         let (size, scale) = (cx.window_size(), cx.scale_factor());
@@ -811,13 +842,16 @@ impl App {
         if self.clock.fixed.is_none() {
             self.full = cx.is_full_screen();
         }
-        let top = if self.full && self.reader.show == Stand::On { 0.0 } else { TOOLBAR };
+        let top = if self.full && (self.reader.show == Stand::On || !self.landing.is_empty()) { 0.0 } else { TOOLBAR };
         if self.brushed.is_none() || self.scale != scale {
             self.brushed = Some(chrome::brushed(scale));
         }
         let r = &mut self.reader;
         let new = (size.w, size.h, scale) != (r.w, r.h, r.scale) || r.top != top;
         (r.w, r.h, r.top, r.scale) = (size.w, size.h, top, scale);
+        for l in &mut self.landing {
+            (l.w, l.h, l.top, l.scale) = (size.w, size.h, top, scale);
+        }
         if new {
             r.fit_lens();
             r.view.jumps = r.view.away;
@@ -1141,7 +1175,7 @@ impl View for App {
         let open = self.reader.is_open();
         let body = if open { self.table() } else { self.library(cx) };
         let invitation = if open { None } else { self.invitation() };
-        let bar = self.toolbar(if self.reader.follows { 1.0 } else { self.reader.cover_up() * if open || self.reader.show == Stand::On { 1.0 } else { 0.0 } });
+        let bar = self.toolbar(self.up());
 
         self.load_covers(cx);
         self.load_pages(cx);
@@ -1185,7 +1219,7 @@ impl View for App {
                     this.back(cx);
                 } else if !this.reader.is_open() {
                     this.shelves.keys = None;
-                    this.set_query(String::new(), cx);
+                    this.set_query(String::new());
                 }
             })
             .on_any_key(|this: &mut App, e, cx| {
@@ -1198,7 +1232,7 @@ impl View for App {
                     // Letters start a search.
                     let query = format!("{}{}", this.query, e.text);
                     let n = query.len();
-                    this.set_query(query, cx);
+                    this.set_query(query);
                     cx.focus_range("search", n..n);
                 }
             })

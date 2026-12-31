@@ -76,8 +76,10 @@ pub struct Shelves {
     pub press: Option<PathBuf>,
     /// The comic that the keys have chosen.
     pub keys: Option<usize>,
-    /// The comic that is not on the shelf now, and how much of its shadow is still there.
-    pub gone: Option<(PathBuf, f32)>,
+    /// The comics that are not on the shelf now, and how much of their shadows is still there.
+    pub gone: Vec<(PathBuf, f32)>,
+    /// Whether a book lies over the shelf. Then the covers do not answer the pointer.
+    pub covered: bool,
     /// Whether files from outside are above the window.
     pub takes: bool,
     glow: Spring,
@@ -104,7 +106,8 @@ impl Default for Shelves {
             pointer: None,
             press: None,
             keys: None,
-            gone: None,
+            gone: Vec::new(),
+            covered: false,
             takes: false,
             glow: Spring::default(),
             filled: false,
@@ -340,7 +343,7 @@ impl Shelves {
     pub fn forget(&mut self, most: usize) {
         if self.covers.len() > most {
             let near = self.visible(4);
-            let keep: HashSet<&PathBuf> = self.order[near].iter().chain(self.gone.as_ref().map(|g| &g.0)).collect();
+            let keep: HashSet<&PathBuf> = self.order[near].iter().chain(self.gone.iter().map(|g| &g.0)).collect();
             self.covers.retain(|p, _| keep.contains(p));
         }
     }
@@ -367,7 +370,7 @@ impl Shelves {
         }
         moves |= go(&mut self.glow, if self.takes { 1.0 } else { 0.0 }, 16.0, 0.004);
 
-        let hot = self.hot().filter(|_| self.gone.is_none()).cloned();
+        let hot = self.hot().filter(|_| !self.covered).cloned();
         let near = self.visible(1);
         let pointer = self.pointer.unwrap_or_default();
         let hot_at = hot.as_ref().and_then(|p| self.home(p));
@@ -381,7 +384,7 @@ impl Shelves {
             if far && s.dy.at == 0.0 && s.show.at == 1.0 {
                 continue;
             }
-            let is_gone = self.gone.as_ref().is_some_and(|g| g.0 == *path);
+            let is_gone = self.gone.iter().any(|g| g.0 == *path);
             let is_hot = hot.as_ref() == Some(path) && !is_gone;
             let is_down = self.press.as_ref() == Some(path) && is_hot;
             let mut m = false;
@@ -441,7 +444,7 @@ impl Shelves {
                 continue;
             }
             let (part, back) = read(path);
-            let gone = self.gone.as_ref().filter(|g| g.0 == *path).map(|g| g.1);
+            let gone = self.gone.iter().find(|g| g.0 == *path).map(|g| g.1);
             let show = s.show.at.clamp(0.0, 1.0);
             // The marks lie on the front of the board, and the cover stands behind it.
             let foot = p.y + p.h;
@@ -632,7 +635,7 @@ mod tests {
         let home = s.home(&path).unwrap();
         assert!(home.w > home.h && (home.y + home.h - (62.0 + s.row_high() - FRONT - STAND)).abs() < 1.0);
         assert_eq!(s.thick(&path), 6.0);
-        s.gone = Some((path.clone(), 0.4));
+        s.gone = vec![(path.clone(), 0.4)];
         s.pointer = Some((home.x + 5.0, home.y + 5.0));
         let read = |p: &Path| (p == path).then(|| Record { page: 4, part: 0.5, ..Record::default() });
         for _ in 0..200 {
@@ -641,7 +644,7 @@ mod tests {
         let p = s.picture(|_| (0.5, false));
         assert!(p.cards.iter().any(|c| c.opacity == 0.0 && c.shadow == 0.4) && p.marks.len() == 2);
         // It comes back, and its ribbon falls over the edge of the board.
-        s.gone = None;
+        s.gone.clear();
         s.pointer = None;
         s.step(0.05, read);
         let m = s.picture(|_| (0.5, false)).marks.into_iter().find(|m| m.ribbon).unwrap();

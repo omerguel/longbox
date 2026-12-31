@@ -411,7 +411,7 @@ impl App {
             .label("Clear")
             .opacity(has)
             .when(self.query.is_empty(), |n| n.passthrough().ax_hidden())
-            .on_click(|this: &mut App, _, cx| this.set_query(String::new(), cx));
+            .on_click(|this: &mut App, _, _| this.set_query(String::new()));
         stack().w(w).h(KEY).child(field.absolute().inset(0)).child(
             row()
                 .absolute()
@@ -430,7 +430,7 @@ impl App {
                         .size(12)
                         .color(rgb(0x1a1b1d))
                         .label("Search")
-                        .on_change(|this: &mut App, e, cx| this.set_query(e.text.to_string(), cx))
+                        .on_change(|this: &mut App, e, _| this.set_query(e.text.to_string()))
                         .on_focus(|this: &mut App, _, _| this.searches = true)
                         .on_blur(|this: &mut App, _, _| this.searches = false)
                         .on_key("enter", |this: &mut App, _, cx| this.open_chosen(cx))
@@ -439,7 +439,7 @@ impl App {
                             this.shelves.choose(1);
                         })
                         .on_key("escape", |this: &mut App, _, cx| {
-                            this.set_query(String::new(), cx);
+                            this.set_query(String::new());
                             cx.blur();
                         }),
                 )

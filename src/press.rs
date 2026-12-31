@@ -400,7 +400,7 @@ pub struct Frame {
     /// How much the table hides the shelf.
     pub table: f32,
     pub book: Option<Stage>,
-    /// The pages beside the present ones.
+    /// The pages beside the present ones, and books that go away.
     pub beside: Vec<Stage>,
     pub pills: Vec<Pill>,
     pub plates: Vec<Plate>,
@@ -854,6 +854,12 @@ impl Press {
             pen.program(&self.leaf);
             (0..n).for_each(|i| self.leaf(pen, s, i, true));
         }
+        for b in f.beside.iter().filter(|b| !b.leaves.is_empty()) {
+            pen.numbers(&b.numbers(f), 0);
+            pen.depth(&self.depth);
+            pen.program(&self.leaf);
+            (0..b.leaves.len().min(LEAVES)).for_each(|i| self.leaf(pen, b, i, true));
+        }
         pen.within(f, 0.0);
         pen.depth(&self.any_depth);
         for p in &f.plates {
@@ -932,19 +938,6 @@ impl Press {
             }
             sheet.show(i, f.w, f.h, f.scale);
             true
-        })
-    }
-
-    /// The time of the card for a frame, in milliseconds: the median of `n` in a row.
-    pub fn cost(&mut self, f: &Frame, n: usize) -> f64 {
-        pool(|| unsafe {
-            let how = self.gpu.describe(BGRA, f.w as usize, f.h as usize, false);
-            set(how, sel!("setUsage:"), 1usize | 4);
-            set(how, sel!("setStorageMode:"), 2usize);
-            let to = Obj::own(send(self.gpu.device.id(), sel!("newTextureWithDescriptor:"), (how,))).unwrap();
-            let all: Vec<Id> = (0..n).map(|_| { let w = self.work(f, to.id()).unwrap(); let _: () = send(w, sel!("commit"), ()); w }).collect();
-            let _: () = send(all[n - 1], sel!("waitUntilCompleted"), ());
-            (send::<f64, _>(all[n - 1], sel!("GPUEndTime"), ()) - send::<f64, _>(all[n / 4], sel!("GPUEndTime"), ())) * 1e3 / (n - 1 - n / 4) as f64
         })
     }
 
