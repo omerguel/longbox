@@ -1,6 +1,7 @@
-//! Drives the whole app, hidden, over comics it makes itself.
+//! Drives the whole app without a window on the screen, over comics that it makes itself.
 
 use coffee::*;
+use longbox::reader::Stand;
 use longbox::{App, store::Store};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ fn bmp(w: u32, h: u32, c: [u8; 3]) -> Vec<u8> {
     b
 }
 
-/// Seven pages, the fourth of them a picture across both sides.
+/// Seven pages. The fourth one is a picture across both sides.
 fn comic(dir: &Path, name: &str) {
     let pages = dir.join("pages");
     std::fs::create_dir_all(&pages).unwrap();
@@ -37,14 +38,49 @@ fn comic(dir: &Path, name: &str) {
     std::fs::remove_dir_all(&pages).unwrap();
 }
 
-fn until(d: &mut Driver, app: Entity<App>, what: &str, f: impl Fn(&App) -> bool) {
-    let start = Instant::now();
-    while !f(app.read(d.cx())) {
-        assert!(start.elapsed() < Duration::from_secs(15), "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(5));
-        d.settle();
+struct Hand<'a, 'b> {
+    d: &'a mut Driver<'b>,
+    app: Entity<App>,
+}
+
+impl Hand<'_, '_> {
+    fn app(&mut self) -> &App {
+        self.app.read(self.d.cx())
     }
-    d.settle();
+
+    /// Lets the time go on until something is true.
+    fn until(&mut self, what: &str, f: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !f(self.app()) {
+            assert!(start.elapsed() < Duration::from_secs(15), "too late: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+            self.d.settle();
+        }
+    }
+
+    /// Waits until all is still and all pages are there.
+    fn rest(&mut self) {
+        self.until("rest", |a| !a.moves && a.loading.is_empty() && a.reader.is_quiet());
+        self.d.settle();
+    }
+
+    fn key(&mut self, k: &str) {
+        self.d.keyboard().key(k);
+        self.rest();
+    }
+
+    /// The first page that shows, and the count of the spreads.
+    fn at(&mut self) -> (usize, usize) {
+        let r = &self.app().reader;
+        (r.page(), r.book.spreads)
+    }
+
+    fn open(&mut self, path: PathBuf) {
+        let app = self.app;
+        app.update(self.d.cx(), |a, cx| a.open(path, cx));
+        self.until("open", |a| a.reader.show == Stand::On && a.reader.fly.at == 1.0 && a.reader.is_ready());
+        self.rest();
+    }
 }
 
 fn main() {
@@ -55,71 +91,136 @@ fn main() {
         comic(&shelf, n);
     }
     std::fs::write(shelf.join("Broken.cbz"), b"nope").unwrap();
-    let mut store = Store::default();
+    let mut store = Store { window: Some([50.0, 50.0, 1100.0, 760.0]), ..Store::default() };
     store.add([shelf.clone()]);
     store.save(&root).unwrap();
     unsafe { std::env::set_var("LONGBOX_DIR", &root) };
 
     let app = std::rc::Rc::new(std::cell::Cell::new(None));
     let made = app.clone();
-    coffee::run_test(move |cx| made.set(Some(longbox::setup(cx))), move |cx| {
-        let window = cx.windows()[0];
-        let app = app.get().unwrap();
-        let mut d = cx.driver(window);
-        d.cx().activate_window(window);
-        until(&mut d, app, "scan", |a| a.scanned && a.covers.len() == 4);
-        let titles: Vec<_> = app.read(d.cx()).comics.iter().map(|c| c.title.clone()).collect();
-        assert_eq!(titles, ["Akira #1", "Broken", "Saga #2", "Saga #10"]);
+    coffee::run_test(
+        move |cx| {
+            let app = longbox::setup(cx);
+            app.update(cx, |a, _| a.clock.fixed = Some(1.0 / 60.0));
+            made.set(Some(app));
+        },
+        move |cx| {
+            let window = cx.windows()[0];
+            let app = app.get().unwrap();
+            let mut d = cx.driver(window);
+            d.cx().activate_window(window);
+            let mut t = Hand { d: &mut d, app };
+            t.until("scan", |a| a.scanned && a.shelves.covers.len() == 4);
+            t.rest();
+            let titles: Vec<_> = t.app().comics.iter().map(|c| c.title.clone()).collect();
+            assert_eq!(titles, ["Akira #1", "Broken", "Saga #2", "Saga #10"]);
 
-        d.type_into("search", "saga");
-        assert_eq!(app.read(d.cx()).shown.len(), 2);
-        d.keyboard().key("enter");
-        until(&mut d, app, "open", |a| a.reader.as_ref().is_some_and(|r| r.settled()) && a.flight.is_none());
-        let at = |d: &mut Driver| app.read(d.cx()).reader.as_ref().map(|r| (r.page(), r.spreads.len()));
-        assert_eq!(at(&mut d), Some((0, 5)));
+            // Letters search, and the first comic opens with the return key.
+            for k in ["s", "a", "g", "a"] {
+                t.key(k);
+            }
+            let a = t.app();
+            assert_eq!((a.query.as_str(), a.shelves.order().len()), ("saga", 2));
+            t.key("enter");
+            t.until("open", |a| a.reader.show == Stand::On && a.reader.fly.at == 1.0 && a.reader.is_ready());
+            t.rest();
+            assert_eq!(t.at(), (0, 5));
 
-        d.keyboard().key("right");
-        assert_eq!(at(&mut d), Some((1, 5)));
-        d.keyboard().key("cmd-d");
-        assert!(app.read(d.cx()).marked());
-        d.keyboard().key("left");
-        assert!(!app.read(d.cx()).marked());
-        d.click(900.0, 400.0);
-        d.click(900.0, 400.0);
-        assert_eq!(at(&mut d), Some((3, 5)), "a wide picture has the spread to itself");
-        d.click(100.0, 400.0);
-        assert_eq!(at(&mut d), Some((1, 5)));
+            // The keys, the corners of the pages and a drag turn them.
+            t.key("right");
+            assert_eq!(t.at(), (1, 5));
+            t.key("cmd-d");
+            assert!(t.app().reader.has_mark());
+            t.key("left");
+            assert!(!t.app().reader.has_mark());
+            t.d.click(900.0, 400.0);
+            t.rest();
+            t.d.click(900.0, 400.0);
+            t.rest();
+            assert_eq!(t.at(), (3, 5), "a wide picture has both sides");
+            t.d.click(200.0, 400.0);
+            t.rest();
+            assert_eq!(t.at(), (1, 5));
+            t.d.drag(pt(980.0, 600.0), pt(250.0, 560.0), 20);
+            t.rest();
+            assert_eq!(t.at(), (3, 5), "a page goes with the hand");
+            t.d.drag(pt(980.0, 600.0), pt(900.0, 600.0), 20);
+            t.rest();
+            assert_eq!(t.at(), (3, 5), "a page that is let go near its place falls back");
 
-        d.keyboard().key("cmd-1");
-        assert_eq!(at(&mut d), Some((1, 7)));
-        d.keyboard().key("cmd-2");
-        d.pinch(Point { x: 550.0, y: 400.0 }, 2.0);
-        assert!(app.read(d.cx()).reader.as_ref().unwrap().zoom > 1.5);
-        d.keyboard().key("escape");
-        assert_eq!(app.read(d.cx()).reader.as_ref().unwrap().zoom, 1.0);
+            // One page, two pages, and the zoom.
+            t.key("cmd-1");
+            assert_eq!(t.at(), (3, 7));
+            t.key("cmd-2");
+            assert_eq!(t.at(), (3, 5));
+            t.d.pinch(pt(550.0, 400.0), 2.0);
+            t.rest();
+            assert!(t.app().reader.lens.at > 1.5);
+            t.key("escape");
+            assert!(t.app().reader.is_open() && t.app().reader.lens.is_whole());
 
-        d.keyboard().key("escape");
-        until(&mut d, app, "close", |a| a.reader.is_none() && a.flight.is_none());
-        let saga = shelf.join("Saga 002 (2012).cbt");
-        let record = app.read(d.cx()).store.records[&saga].clone();
-        assert_eq!((record.page, record.read, record.marks.len()), (1, false, 1));
+            // The strip comes with the pointer, and a click there goes to a page.
+            t.d.move_to(550.0, 750.0);
+            t.rest();
+            assert_eq!(t.app().reader.foot.at, 1.0);
+            let a = t.app();
+            let first = a.strip.place(&a.reader);
+            t.d.click(first.x + 30.0, first.y + 50.0);
+            t.rest();
+            assert_eq!(t.at(), (0, 5));
+            t.d.move_to(550.0, 300.0);
+            t.rest();
+            assert_eq!(t.app().reader.foot.at, 0.0);
 
-        app.update(d.cx(), |a, cx| a.open(saga.clone(), cx));
-        until(&mut d, app, "reopen", |a| a.reader.as_ref().is_some_and(|r| r.settled()) && a.flight.is_none());
-        assert_eq!(at(&mut d), Some((1, 5)), "opens where it was left");
-        d.keyboard().key("end");
-        d.keyboard().key("escape");
-        until(&mut d, app, "close at the end", |a| a.reader.is_none() && a.flight.is_none());
-        assert!(app.read(d.cx()).store.records[&saga].read);
+            // A hand on the track of the display.
+            let track = t.d.anchor("track").unwrap();
+            t.d.drag(pt(track.x + 6.0, track.y + 8.0), pt(track.x + track.w - 6.0, track.y + 8.0), 10);
+            t.rest();
+            assert_eq!(t.at(), (6, 5));
 
-        app.update(d.cx(), |a, cx| a.open(shelf.join("Broken.cbz"), cx));
-        until(&mut d, app, "give up on a broken file", |a| a.reader.is_none());
+            // The comic after this one comes after the last page.
+            t.key("home");
+            t.key("right");
+            t.key("escape");
+            t.until("close", |a| a.reader.show == Stand::Off);
+            let saga = shelf.join("Saga 002 (2012).cbt");
+            let record = t.app().store.records[&saga].clone();
+            assert_eq!((record.page, record.read, record.marks.len()), (1, false, 1));
+            t.open(saga.clone());
+            assert_eq!(t.at(), (1, 5), "a comic opens where the user stopped");
+            t.key("end");
+            assert!(t.app().store.records[&saga].read);
+            t.key("right");
+            t.until("next", |a| a.reader.path.ends_with("Saga 010 (2013).cbt") && a.reader.fly.at == 1.0 && a.reader.is_ready());
+            t.rest();
+            assert_eq!(t.at(), (0, 5));
+            t.key("escape");
+            t.until("close at the end", |a| a.reader.show == Stand::Off);
 
-        let frames = d.frames_drawn();
-        std::thread::sleep(Duration::from_millis(50));
-        d.settle();
-        assert_eq!(d.frames_drawn(), frames, "an idle window draws nothing");
-        std::fs::remove_dir_all(&root).unwrap();
-        println!("ui ok");
-    })
+            // A closing book comes back when somebody presses its cover.
+            t.key("escape");
+            assert_eq!(t.app().shelves.order().len(), 4);
+            t.open(saga.clone());
+            app.update(t.d.cx(), |a, cx| a.close(cx));
+            t.d.perf(6, Drive::Render);
+            let part = t.app().reader.fly.at;
+            assert!(part < 1.0 && part > 0.2);
+            app.update(t.d.cx(), |a, cx| a.open(saga.clone(), cx));
+            t.rest();
+            assert!(t.app().reader.is_open() && t.app().reader.fly.at == 1.0);
+            t.key("escape");
+
+            app.update(t.d.cx(), |a, cx| a.open(shelf.join("Broken.cbz"), cx));
+            t.until("a broken file", |a| a.reader.show == Stand::Off);
+
+            // Nothing moves, so nothing draws.
+            t.rest();
+            let frames = t.d.frames_drawn();
+            std::thread::sleep(Duration::from_millis(60));
+            t.d.settle();
+            assert_eq!(t.d.frames_drawn(), frames, "a still window draws nothing");
+            std::fs::remove_dir_all(&root).unwrap();
+            println!("ui ok");
+        },
+    )
 }

@@ -283,6 +283,8 @@ pub struct Stage {
     pub rim: f32,
     /// Whether the pages go from right to left. Then the picture is the mirror of the model.
     pub back: bool,
+    /// How much of the light of the shelf is on the cover.
+    pub gloss: f32,
     pub left: Option<Shown>,
     pub right: Option<Shown>,
     pub leaves: Vec<Roll>,
@@ -313,6 +315,8 @@ pub struct Card {
     pub light: f32,
     /// Whether it is only a small page.
     pub flat: bool,
+    /// Whether its fold is at the right side.
+    pub back: bool,
     pub picture: Option<Texture>,
 }
 
@@ -336,6 +340,7 @@ impl Default for Card {
             mix: 1.0,
             light: 1.0,
             flat: false,
+            back: false,
             picture: None,
         }
     }
@@ -373,6 +378,7 @@ pub struct Plate {
     /// The middle of the arrow at its upper side, or a negative number.
     pub arrow: f32,
     pub cards: Vec<Card>,
+    pub marks: Vec<Mark>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -417,7 +423,7 @@ impl Stage {
             self.to_left, self.to_right, self.thick_left, self.thick_right,
             self.shadow, self.height, f.scale, self.brim,
             self.open[0], self.open[1], self.open[2], self.open[3],
-            self.dim, self.rim, if self.back { 1.0 } else { 0.0 }, 0.0,
+            self.dim, self.rim, if self.back { 1.0 } else { 0.0 }, self.gloss,
         ];
         for i in 0..LEAVES {
             match self.leaves.get(i) {
@@ -438,7 +444,7 @@ impl Card {
         out.extend(self.uv);
         out.extend(rgb(self.paper));
         out.push(if self.picture.is_some() { self.mix } else { 0.0 });
-        out.extend([scale, self.light, if self.flat { 1.0 } else { 0.0 }, 0.0]);
+        out.extend([scale, self.light, if self.flat { 1.0 } else { 0.0 }, if self.back { 1.0 } else { 0.0 }]);
         out
     }
 }
@@ -725,9 +731,6 @@ impl Press {
 
     fn cards(&self, pen: &Pen, f: &Frame, cards: &[Card], view: &[f32; 4]) {
         for c in cards {
-            if c.opacity <= 0.0 {
-                continue;
-            }
             let d = c.numbers(f.scale);
             pen.points(view, 0);
             pen.numbers(&d, 1);
@@ -735,8 +738,21 @@ impl Press {
                 pen.program(&self.shade);
                 pen.plane();
             }
-            pen.program(&self.card);
-            pen.picture(c.picture.as_ref(), 0);
+            if c.opacity > 0.0 {
+                pen.program(&self.card);
+                pen.picture(c.picture.as_ref(), 0);
+                pen.plane();
+            }
+        }
+    }
+
+    fn marks(&self, pen: &Pen, f: &Frame, marks: &[Mark], view: &[f32; 4]) {
+        pen.points(view, 0);
+        pen.program(&self.mark);
+        for m in marks {
+            let mut d = m.at.to_vec();
+            d.extend([if m.ribbon { 1.0 } else { 0.0 }, m.on, f.scale, m.light]);
+            pen.numbers(&d, 1);
             pen.plane();
         }
     }
@@ -765,14 +781,7 @@ impl Press {
             pen.program(&self.shelf);
             pen.picture(Some(&self.wood), 0);
             pen.plane();
-            pen.points(&view, 0);
-            pen.program(&self.mark);
-            for m in &b.marks {
-                let mut d = m.at.to_vec();
-                d.extend([if m.ribbon { 1.0 } else { 0.0 }, m.on, f.scale, m.light]);
-                pen.numbers(&d, 1);
-                pen.plane();
-            }
+            self.marks(pen, f, &b.marks, &view);
             self.cards(pen, f, &b.cards, &view);
         }
         let mut table = view.to_vec();
@@ -783,7 +792,6 @@ impl Press {
             pen.picture(Some(&self.linen), 0);
             pen.plane();
         }
-        pen.within(f, 0.0);
         if f.book.is_some() {
             // The ground of all books is below all pages.
             let all: Vec<(&Stage, Vec<f32>)> = f.beside.iter().map(|b| (b, b.numbers(f))).chain([(s, scene.clone())]).collect();
@@ -799,10 +807,12 @@ impl Press {
             }
         }
         if f.top > 0.0 {
-            pen.within(f, f.top);
             pen.numbers(&table, 0);
             pen.program(&self.veil);
             pen.plane();
+        }
+        // A page that turns is above the toolbar, but not when the book already goes below that.
+        if s.top >= f.top {
             pen.within(f, 0.0);
         }
         if n > 0 {
@@ -811,6 +821,7 @@ impl Press {
             pen.program(&self.leaf);
             (0..n).for_each(|i| self.leaf(pen, s, i, true));
         }
+        pen.within(f, 0.0);
         pen.depth(&self.any_depth);
         for p in &f.plates {
             if p.opacity <= 0.0 {
@@ -828,6 +839,7 @@ impl Press {
             if end - x >= 1.0 {
                 set(pen.0, sel!("setScissorRect:"), Scissor { x: x as usize, y: 0, w: (end - x) as usize, h: f.h as usize });
                 self.cards(pen, f, &p.cards, &view);
+                self.marks(pen, f, &p.marks, &view);
                 pen.within(f, 0.0);
             }
         }

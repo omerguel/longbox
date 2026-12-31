@@ -145,7 +145,7 @@ fragment float4 shelf_f(Out in [[stage_in]], constant Shelf &s [[buffer(0)]], te
     float2 g = float2(p.x + slide * size.x, (v / px * 2.0) + (n * 0.37 + slide) * size.y) / size;
     // The lamp hangs above the middle of the window.
     float far = length(float2(x * 0.92, (at.y - s.view.w) / (s.view.y - s.view.w) * 0.9 - 0.25));
-    float lamp = mix(1.16, 0.52, smoothstep(0.0, 1.35, far));
+    float lamp = mix(1.20, 0.60, smoothstep(0.0, 1.35, far));
     float3 c;
     if (v < wall) {
         c = tex_wall(wood, g, px);
@@ -155,18 +155,18 @@ fragment float4 shelf_f(Out in [[stage_in]], constant Shelf &s [[buffer(0)]], te
         shade *= 1.0 - 0.42 * exp(-down / 5.0) - 0.10 * exp(-down / 26.0);
         // Light falls on the wall from above and gets weaker on its way down.
         shade *= 1.0 + 0.16 * exp(-pow((up / (wall / px) - 0.52) / 0.34, 2.0));
-        c *= shade * lamp * 0.46;
+        c *= shade * lamp * float3(0.62, 0.575, 0.54);
     } else if (v < wall + T) {
         float t = (v - wall) / T;
         float2 u = float2(p.x * 0.9 + slide * 900.0, (n * 0.61 + 0.2) * size.y + t * 60.0) / size;
-        c = tex_wall(wood, u, px) * float3(1.34, 1.27, 1.18);
+        c = tex_wall(wood, u, px) * float3(1.62, 1.50, 1.36);
         c *= mix(0.30, 1.02, pow(t, 0.75)) * lamp;
         // Its polish gives a little of the lamp back.
         c += float3(0.05, 0.042, 0.034) * smoothstep(0.35, 1.0, t) * exp(-x * x * 3.0) * lamp;
     } else {
         float t = (v - wall - T) / F, d = (v - wall - T) / px;
         float2 u = float2(p.x + slide * 1300.0, (n * 0.23 + 0.55) * size.y + d * 2.0) / size;
-        c = tex_wall(wood, u, px) * float3(1.42, 1.34, 1.24);
+        c = tex_wall(wood, u, px) * float3(1.84, 1.70, 1.52);
         // The edge is a little round: light above, dark below.
         c *= mix(1.10, 0.62, smoothstep(0.0, 1.0, t)) * lamp;
         c += float3(1.0, 0.86, 0.68) * (0.20 * exp(-d * d * 1.4) + 0.028 * exp(-d / 3.0)) * lamp;
@@ -190,7 +190,7 @@ struct Card {
     float4 light;  // the place of the pointer on it, how much its gloss follows that, the blue ring around it
     float4 uv;     // where its picture starts, and its scale
     float4 paper;  // the colour of its paper, and how much the picture shows
-    float4 room;   // the pixels of a point, how dark it is, 1 for a flat page without gloss
+    float4 room;   // the pixels of a point, how dark it is, 1 for a flat page without gloss, 1 for a comic with its fold at the right side
 };
 
 // How far the shadow and the ring go.
@@ -208,33 +208,32 @@ vertex Out shade_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], co
 // What a cover does to the wall and to the board: its shadow, and the ring when the keys are on it.
 fragment float4 shade_f(Out in [[stage_in]], constant Card &c [[buffer(1)]]) {
     float px = c.room.x, out_of = c.pose.z / px, lean = max(c.pose.x, 0.0);
-    float2 p = in.m, lo = c.rect.xy, hi = c.rect.xy + c.rect.zw + float2(c.look.z, 0.0);
+    float2 p = in.m, lo = c.rect.xy, hi = c.rect.xy + c.rect.zw;
+    if (c.room.w > 0.5) lo.x -= c.look.z;
+    else hi.x += c.look.z;
     // The lamp is above, so the shadow falls down. What comes nearer to the eye has a wider one.
     float far = out_of + lean * 90.0;
     float2 fall = float2(0.0, 2.5 + far * 0.55) * px;
     float wide = soft_box(p - fall, lo + float2(2.0, 3.0) * px, hi - float2(2.0, 0.0) * px, (7.0 + far * 0.75) * px);
     float close = soft_box(p - float2(0.0, 1.0 * px), lo, hi, 2.4 * px);
     float dark = 1.0 - (1.0 - 0.74 * wide) * (1.0 - 0.46 * close * exp(-out_of / 7.0));
-    float a = dark * c.look.w * c.pose.w;
-    // The board below it has no light at the foot of the cover.
-    float4 out = float4(0.0, 0.0, 0.0, a);
+    float4 out = float4(0.0, 0.0, 0.0, dark * c.look.w);
     if (c.light.w > 0.0) {
         float d = box(p, lo, hi, c.look.x) / px;
         float ring = c.light.w * (0.85 * cover_of(d - 2.6) + 0.55 * exp(-max(d - 2.0, 0.0) / 3.4));
-        out = mix(out, float4(srgb(float3(0.33, 0.66, 1.0)), 1.0), clamp(ring, 0.0, 1.0) * c.pose.w);
-        out.rgb *= out.a > 0.0 ? 1.0 : 0.0;
+        out = mix(out, float4(srgb(float3(0.33, 0.66, 1.0)), 1.0), clamp(ring, 0.0, 1.0));
     }
     return out;
 }
 
 vertex Out card_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], constant Card &c [[buffer(1)]]) {
     Out o;
-    float2 size = c.rect.zw + float2(c.look.z, 0.0);
-    o.m = float2(i & 1, i >> 1) * size;
+    // x starts at its fold.
+    o.m = float2(i & 1, i >> 1) * (c.rect.zw + float2(c.look.z, 0.0));
     o.q = 0.0;
     // It stands on its foot and leans out there, and it turns around its middle.
     float eye = c.rect.w * 4.2;
-    float3 p = float3(o.m.x - c.rect.z * 0.5, o.m.y - c.rect.w, 0.0);
+    float3 p = float3((o.m.x - c.rect.z * 0.5) * (c.room.w > 0.5 ? -1.0 : 1.0), o.m.y - c.rect.w, 0.0);
     p = float3(p.x, p.y * cos(c.pose.x), -p.y * sin(c.pose.x));
     p = float3(p.x * cos(c.pose.y) + p.z * sin(c.pose.y), p.y, p.z * cos(c.pose.y) - p.x * sin(c.pose.y));
     p.z += c.pose.z;
@@ -248,34 +247,40 @@ vertex Out card_v(uint i [[vertex_id]], constant float4 &view [[buffer(0)]], con
 
 static float crease(float x, float how) { return how * (0.26 * exp(-x * 46.0) + 0.12 * exp(-x * 12.0)); }
 
+// What the light of the shelf does to a cover: a bend at its fold, gloss over the paper, and light on
+// its upper side. `p` is the place on it in points, with x from the fold.
+static float3 shelved(float3 c, float2 p, float2 size, float lean, float out, float3 pointer, bool back) {
+    float2 m = p / size;
+    // Its lower side is near to the dark board. A cover that leans out turns away from the lamp.
+    float light = 1.0 - 0.20 * exp(-(size.y - p.y) / 9.0);
+    light *= 1.0 - 0.55 * max(lean, 0.0) * (1.0 - m.y) + 0.10 * out / 24.0;
+    float bend = 0.085 * exp(-pow((p.x - 5.5) / 1.6, 2.0)) + 0.16 * exp(-pow((p.x - 0.6) / 0.8, 2.0));
+    c = c * light + bend * 0.66 * (0.25 + c);
+    // Gloss: a wide soft light that lies over the paper. It moves when the cover moves.
+    if (back) m.x = 1.0 - m.x;
+    float2 lamp = mix(float2(0.24, -0.12), float2(1.0 - pointer.x, -0.15 + 0.55 * (1.0 - pointer.y)), pointer.z);
+    float g = dot(m - lamp, normalize(float2(0.52, 0.85)));
+    c += exp(-pow(g / 0.26, 2.0)) * mix(0.045, 0.105, pointer.z) * float3(1.0, 0.97, 0.92);
+    c += 0.16 * exp(-p.y * 1.3) * float3(1.0, 0.95, 0.88);
+    return c * (1.0 - 0.30 * exp(-(size.x - p.x) * 1.1));
+}
+
 fragment float4 card_f(Out in [[stage_in]], constant Card &c [[buffer(1)]], texture2d<float> tex [[texture(0)]]) {
     float px = c.room.x;
-    float2 size = c.rect.zw, m = in.m / size, w = max(fwidth(in.m), 1e-4);
+    bool back = c.room.w > 0.5;
+    float2 size = c.rect.zw, m = clamp(in.m / size, 0.0, 1.0), w = max(fwidth(in.m), 1e-4);
     float3 paper = srgb(c.paper.rgb), out = paper;
-    if (c.paper.w > 0.0) out = mix(paper, fine(tex, c.uv.xy + clamp(m, 0.0, 1.0) * c.uv.zw), c.paper.w);
+    if (c.paper.w > 0.0) out = mix(paper, fine(tex, c.uv.xy + float2(back ? 1.0 - m.x : m.x, m.y) * c.uv.zw), c.paper.w);
     float edge = box(in.m, 0.0, size + float2(c.look.z, 0.0), c.look.x) / max(w.x, w.y);
     float a = cover_of(edge);
     if (c.room.z < 0.5) {
-        float light = pow(1.0 - crease(m.x, c.look.y), 2.2);
-        // The cover bends at its fold, and the bend is bright.
-        float bend = exp(-pow((in.m.x / px - 5.5) / 1.6, 2.0)) * 0.085 + exp(-pow((in.m.x / px - 0.6) / 0.8, 2.0)) * 0.16;
-        // Its lower side is near to the dark board. A cover that leans out turns away from the lamp.
-        light *= 1.0 - 0.20 * exp(-(size.y - in.m.y) / (9.0 * px));
-        light *= 1.0 - 0.55 * max(c.pose.x, 0.0) * (1.0 - m.y) + 0.10 * c.pose.z / (24.0 * px);
-        out = out * light + bend * c.look.y * 2.2 * (0.25 + out);
-        // Gloss: a wide soft light that lies over the paper. It moves when the cover moves.
-        float2 lamp = mix(float2(0.24, -0.12), float2(1.0 - c.light.x, -0.15 + 0.55 * (1.0 - c.light.y)), c.light.z);
-        float g = dot(m - lamp, normalize(float2(0.52, 0.85)));
-        float sheen = exp(-pow(g / 0.26, 2.0)) * mix(0.045, 0.105, c.light.z);
-        out += sheen * float3(1.0, 0.97, 0.92);
-        // The upper side catches the lamp.
-        out += 0.16 * exp(-in.m.y / px * 1.3) * float3(1.0, 0.95, 0.88);
-        out *= 1.0 - 0.30 * exp(-(size.x - in.m.x) / px * 1.1);
-        // The other pages show as thin lines at its right side.
+        out *= pow(1.0 - crease(m.x, c.look.y), 2.2);
+        out = shelved(out, in.m / px, size / px, c.pose.x, c.pose.z / px, c.light.xyz, back);
+        // The other pages show as thin lines at its open side.
         float x = in.m.x - size.x;
         if (c.look.z > 0.0 && x > -0.5) {
             float e = clamp(x / c.look.z, 0.0, 1.0);
-            float3 lines = float3(pow((0.78 - 0.24 * e) * (0.88 + 0.12 * cos(x * 2.0 * PI / (1.7 * px))), 2.2));
+            float3 lines = float3(pow((0.80 - 0.18 * e) * (0.90 + 0.10 * cos(x * 2.0 * PI / (1.7 * px))), 2.2));
             out = mix(out, lines, clamp(x + 0.5, 0.0, 1.0));
         }
     } else {
@@ -693,6 +698,8 @@ fragment float4 page_f(Out in [[stage_in]], constant Scene &s [[buffer(0)]], con
     float light = light_of(sum);
     float a = corners(s, in.m) * shown(s, model_at(s, in.pos.xy));
     float3 c = marked(s, f, picture(s, f, tex, m), m) * pow(light, 2.2);
+    // A cover that comes from the shelf or goes back there still has some of its light.
+    if (s.rest.w > 0.0) c = mix(c, shelved(c, in.m / s.look.z, s.book.zw / s.look.z, 0.0, 0.0, 0.0, s.rest.z > 0.5), s.rest.w);
     return float4(c * a, a);
 }
 

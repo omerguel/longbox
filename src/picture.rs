@@ -3,7 +3,6 @@
 use crate::leaves::Size;
 use crate::panels::Small;
 use std::ffi::{CString, c_void};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::null;
 
@@ -34,7 +33,7 @@ unsafe extern "C" {
     fn CGImageSourceCreateWithData(data: Ref, options: Ref) -> Ref;
     fn CGImageSourceCopyPropertiesAtIndex(src: Ref, i: usize, options: Ref) -> Ref;
     fn CGImageSourceCreateThumbnailAtIndex(src: Ref, i: usize, options: Ref) -> Ref;
-    fn CGImageDestinationCreateWithURL(url: Ref, kind: Ref, count: usize, options: Ref) -> Ref;
+    fn CGImageDestinationCreateWithData(to: Ref, kind: Ref, count: usize, options: Ref) -> Ref;
     fn CGImageDestinationAddImage(to: Ref, image: Ref, options: Ref);
     fn CGImageDestinationFinalize(to: Ref) -> bool;
 }
@@ -52,7 +51,9 @@ unsafe extern "C" {
     fn CFDictionaryGetValue(d: Ref, key: Ref) -> Ref;
     fn CFDictionaryCreate(alloc: Ref, keys: *const Ref, values: *const Ref, n: isize, k: *const Callbacks, v: *const Callbacks) -> Ref;
     fn CFStringCreateWithCString(alloc: Ref, text: *const std::ffi::c_char, encoding: u32) -> Ref;
-    fn CFURLCreateFromFileSystemRepresentation(alloc: Ref, path: *const u8, len: isize, folder: bool) -> Ref;
+    fn CFDataCreateMutable(alloc: Ref, most: isize) -> Ref;
+    fn CFDataGetLength(d: Ref) -> isize;
+    fn CFDataGetBytePtr(d: Ref) -> *const u8;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -176,33 +177,41 @@ impl Picture {
     }
 }
 
-/// Writes pixels to a file, as a JPEG or, for a name with `png`, as a PNG. The file is there with all
-/// of its bytes or not at all.
-pub fn write(path: &Path, px: &[u8], size: Size) -> bool {
+/// The kinds of files that this writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Jpeg,
+    Png,
+}
+
+/// Pixels as the bytes of a file.
+pub fn pack(px: &[u8], size: Size, kind: Kind) -> Option<Vec<u8>> {
     let (w, h) = (size.w as usize, size.h as usize);
     if w == 0 || h == 0 || px.len() < w * h * 4 {
-        return false;
+        return None;
     }
-    let png = path.extension().is_some_and(|e| e == "png");
+    unsafe {
+        let space = Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceSRGB))?;
+        let c = Owned::new(CGBitmapContextCreate(px.as_ptr().cast_mut().cast(), w, h, 8, w * 4, space.0, BGRX))?;
+        let image = Owned::new(CGBitmapContextCreateImage(c.0))?;
+        let name = CString::new(if kind == Kind::Png { "public.png" } else { "public.jpeg" }).ok()?;
+        let name = Owned::new(CFStringCreateWithCString(null(), name.as_ptr(), UTF8))?;
+        let out = Owned::new(CFDataCreateMutable(null(), 0))?;
+        let to = Owned::new(CGImageDestinationCreateWithData(out.0, name.0, 1, null()))?;
+        let q = 0.88f64;
+        let q = Owned::new(CFNumberCreate(null(), FLOAT64, (&raw const q).cast()))?;
+        let how = dictionary(&[(kCGImageDestinationLossyCompressionQuality, q.0)])?;
+        CGImageDestinationAddImage(to.0, image.0, how.0);
+        CGImageDestinationFinalize(to.0).then(|| std::slice::from_raw_parts(CFDataGetBytePtr(out.0), CFDataGetLength(out.0) as usize).to_vec())
+    }
+}
+
+/// Writes a file so that all of its bytes are there or none.
+pub fn put(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
-    let made = unsafe {
-        (|| {
-            let space = Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceSRGB))?;
-            let c = Owned::new(CGBitmapContextCreate(px.as_ptr().cast_mut().cast(), w, h, 8, w * 4, space.0, BGRX))?;
-            let image = Owned::new(CGBitmapContextCreateImage(c.0))?;
-            let kind = CString::new(if png { "public.png" } else { "public.jpeg" }).ok()?;
-            let kind = Owned::new(CFStringCreateWithCString(null(), kind.as_ptr(), UTF8))?;
-            let url = Owned::new(CFURLCreateFromFileSystemRepresentation(null(), part.as_bytes().as_ptr(), part.len() as isize, false))?;
-            let to = Owned::new(CGImageDestinationCreateWithURL(url.0, kind.0, 1, null()))?;
-            let q = 0.88f64;
-            let q = Owned::new(CFNumberCreate(null(), FLOAT64, (&raw const q).cast()))?;
-            let how = dictionary(&[(kCGImageDestinationLossyCompressionQuality, q.0)])?;
-            CGImageDestinationAddImage(to.0, image.0, how.0);
-            CGImageDestinationFinalize(to.0).then_some(())
-        })()
-    };
-    made.is_some() && std::fs::rename(&part, path).is_ok()
+    std::fs::write(&part, bytes)?;
+    std::fs::rename(part, path)
 }
 
 /// Makes a picture smaller: each new pixel is the mean of the ones below it. The new rows have red
@@ -265,13 +274,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_picture_goes_to_a_file_and_back() {
+    fn a_picture_goes_to_bytes_and_back() {
         let size = Size { w: 6, h: 4 };
         let px: Vec<u8> = (0..24u8).flat_map(|i| [i * 10, 200, 255 - i * 10, 255]).collect();
-        let file = std::env::temp_dir().join(format!("longbox-picture-{}.png", std::process::id()));
-        assert!(write(&file, &px, size));
-        let bytes = std::fs::read(&file).unwrap();
-        std::fs::remove_file(&file).unwrap();
+        let bytes = pack(&px, size, Kind::Png).unwrap();
+        assert!(pack(&px, Size { w: 9, h: 9 }, Kind::Jpeg).is_none());
         assert_eq!(super::size(&bytes), Some(size));
         let p = Picture::read(&bytes, 6).unwrap();
         assert_eq!((p.size, p.pixels().unwrap()), (size, px));

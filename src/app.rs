@@ -1,61 +1,151 @@
-//! The app's state, its menus, and the window they're in.
+//! The app: it gives what the user does to the shelf and to the reader, orders the work of the
+//! threads, and shows the picture that comes out of it.
 
-use crate::chrome::TOOLBAR;
-use crate::reader::{Flight, Reader};
-use crate::shelf;
-use crate::store::{self, Comic, Store};
-use crate::texture::Textures;
+use crate::archive::Archive;
+use crate::chrome::{self, Display, Key, TOOLBAR, Ticker};
+use crate::covers::{self, Cover};
+use crate::hands::{self, Hands};
+use crate::motion::{Clock, Glide, Motions, smoothstep};
+use crate::objc::{Id, NIL, class, pool, send};
+use crate::panels::panels;
+use crate::picture::{self, Picture};
+use crate::press::{Frame, Gpu, Press, Sheet, Stage};
+use crate::reader::{Pic, Place, Read, Reader, Stand, Ways};
+use crate::sel;
+use crate::shelf::Shelves;
+use crate::store::{self, Comic, Record, Store};
+use crate::strip::{PAGE, Scrub, Strip};
 use coffee::*;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How many covers and small pages the threads read at the same time, and how many covers stay.
+const COVERS: usize = 4;
+const THUMBS: usize = 2;
+const KEEP: usize = 240;
+/// The time in which a book that is read goes off the table, in seconds.
+const PART: f32 = 0.42;
 
 pub struct App {
     pub dir: PathBuf,
     pub store: Store,
     pub comics: Vec<Comic>,
-    /// The comics that match the search, as places in `comics`.
-    pub shown: Vec<usize>,
     pub query: String,
-    pub selected: Option<usize>,
-    pub hover: Option<PathBuf>,
-    pub covers: HashMap<PathBuf, Option<Pixels>>,
-    pub loading: HashSet<PathBuf>,
+    /// Whether the folders have been read.
     pub scanned: bool,
-    pub reader: Option<Reader>,
-    pub flight: Option<Flight>,
-    pub serial: u64,
-    pub size: Size,
-    pub tex: Textures,
+    pub shelves: Shelves,
+    pub reader: Reader,
+    pub strip: Strip,
+    /// The files of the open comic, for the reader with this number.
+    archive: Option<(u64, Arc<Archive>)>,
+    /// A book that goes off the table while the next one comes.
+    parting: Option<(Stage, Glide)>,
+    pub loading: HashSet<PathBuf>,
+
+    gpu: Option<Gpu>,
+    press: Option<Press>,
+    sheet: Option<Sheet>,
+    /// The picture that the display has.
+    drawn: Option<Frame>,
+
+    pub clock: Clock,
+    pub now: f64,
+    pub dt: f32,
+    pub moves: bool,
     /// The user has asked the system for less motion.
     pub still: bool,
-    pub save: Option<Timer>,
-    /// A file to open once it's on the shelf.
+    pub motions: Motions,
+    pub size: Size,
+    scale: f32,
+
+    // The toolbar
+    pub brushed: Option<Pixels>,
+    pub awake: f32,
+    pub ticker: Ticker,
+    pub last_track: f32,
+    pub scrub: Option<Scrub>,
+    pub over: Option<Key>,
+    pub pushed: Option<Key>,
+    pub acted: f64,
+    pub on_bar: bool,
+    pub wants_bar: bool,
+    pub searches: bool,
+    pub over_invite: bool,
+    pub press_invite: bool,
+    /// The knob beside the shelves: whether the pointer is on it, and where a hand has it.
+    over_knob: bool,
+    knob: Option<f32>,
+
+    save: Option<Timer>,
+    /// A file to open when it is on the shelf.
     pending: Option<PathBuf>,
 }
 
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {
+    fn CACurrentMediaTime() -> f64;
+}
+
+/// The graphics card and its programs. A thread makes them while the app starts.
+static EARLY: Mutex<Option<std::thread::JoinHandle<Option<Press>>>> = Mutex::new(None);
+
+/// Starts the work that the first picture waits for.
+pub fn warm_up() {
+    *EARLY.lock().unwrap() = Some(std::thread::spawn(|| Press::new(Gpu::new()?)));
+}
+
 impl App {
-    pub fn new(dir: PathBuf) -> App {
-        App {
-            store: Store::load(&dir),
-            dir,
-            comics: Vec::new(),
-            shown: Vec::new(),
+    pub fn new(dir: PathBuf, press: Option<Press>) -> App {
+        let store = Store::load(&dir);
+        let mut app = App {
+            comics: store::sorted(store.shelf.iter().cloned()),
             query: String::new(),
-            selected: None,
-            hover: None,
-            covers: HashMap::new(),
-            loading: HashSet::new(),
             scanned: false,
-            reader: None,
-            flight: None,
-            serial: 0,
-            size: size(1100.0, 760.0),
-            tex: Textures::new(shelf::ROW),
+            shelves: Shelves::new(store.high),
+            reader: Reader::default(),
+            strip: Strip::default(),
+            archive: None,
+            parting: None,
+            loading: HashSet::new(),
+            gpu: press.as_ref().map(|p| p.gpu.clone()),
+            press,
+            sheet: None,
+            drawn: None,
+            clock: Clock::default(),
+            now: 0.0,
+            dt: 0.0,
+            moves: false,
             still: reduce_motion(),
+            motions: Motions::default(),
+            size: size(0.0, 0.0),
+            scale: 1.0,
+            brushed: None,
+            awake: 1.0,
+            ticker: Ticker::default(),
+            last_track: 0.0,
+            scrub: None,
+            over: None,
+            pushed: None,
+            acted: 0.0,
+            on_bar: false,
+            wants_bar: false,
+            searches: false,
+            over_invite: false,
+            press_invite: false,
+            over_knob: false,
+            knob: None,
             save: None,
             pending: None,
-        }
+            store,
+            dir,
+        };
+        app.filter();
+        app
     }
+
+    // The library
 
     pub fn scan(&mut self, cx: &mut Cx) {
         let (sources, hidden) = (self.store.sources.clone(), self.store.hidden.clone());
@@ -63,11 +153,11 @@ impl App {
             this.scanned = true;
             if this.comics != comics {
                 this.comics = comics;
+                this.store.shelf = this.comics.iter().map(|c| c.path.clone()).collect();
                 this.filter();
+                this.changed(cx);
             }
             if let Some(path) = this.pending.take() {
-                this.close(cx);
-                this.flight = None;
                 this.open(path, cx);
             }
         });
@@ -75,19 +165,22 @@ impl App {
 
     fn filter(&mut self) {
         let words: Vec<String> = self.query.to_lowercase().split_whitespace().map(String::from).collect();
-        let fits = |c: &Comic| {
+        let fits = |c: &&Comic| {
             let title = c.title.to_lowercase();
             words.iter().all(|w| title.contains(w.as_str()))
         };
-        self.shown = (0..self.comics.len()).filter(|&i| fits(&self.comics[i])).collect();
-        self.selected = None;
-        self.hover = None;
+        let order: Vec<PathBuf> = self.comics.iter().filter(fits).map(|c| c.path.clone()).collect();
+        if order != self.shelves.order() {
+            self.shelves.arrange(order);
+        }
     }
 
-    pub fn set_query(&mut self, query: String, cx: &mut Cx) {
-        self.query = query;
-        self.filter();
-        cx.scroll_to("shelf", pt(0.0, 0.0), false);
+    pub fn set_query(&mut self, query: String, _cx: &mut Cx) {
+        if self.query != query {
+            self.query = query;
+            self.filter();
+            self.shelves.roll.go(0.0);
+        }
     }
 
     pub fn add(&mut self, paths: Vec<PathBuf>, cx: &mut Cx) {
@@ -101,29 +194,25 @@ impl App {
         cx.open_panel(panel, &cx.entity(), |this: &mut App, e, cx| this.add(e.paths.iter().cloned().collect(), cx));
     }
 
-    pub fn open_selected(&mut self, cx: &mut Cx) {
-        if let Some(&i) = self.shown.get(self.selected.unwrap_or(0)) {
-            let path = self.comics[i].path.clone();
+    pub fn open_chosen(&mut self, cx: &mut Cx) {
+        if let Some(path) = self.shelves.order().get(self.shelves.keys.unwrap_or(0)).cloned() {
             self.open(path, cx);
         }
     }
 
-    pub fn slot_rect(&self, n: usize, cx: &mut Cx) -> Option<Rect> {
-        // The shelf isn't on screen while reading, so this is worked out rather than looked up.
-        let top = cx.scroll_offset("shelf").y;
-        self.slot_frame(n).map(|r| Rect::new(r.x, r.y - top, r.w, r.h)).filter(|r| r.y + r.h > 0.0 && r.y < self.size.h - TOOLBAR)
+    fn title_of(&self, path: &Path) -> String {
+        self.comics.iter().find(|c| c.path == *path).map_or_else(|| store::title(path), |c| c.title.clone())
     }
 
-    pub fn comic_menu(&mut self, path: PathBuf, cx: &mut Cx) {
+    fn menu(&mut self, path: PathBuf, cx: &mut Cx) {
         let read = self.store.records.get(&path).is_some_and(|r| r.read);
         let (a, b, c, d) = (path.clone(), path.clone(), path.clone(), path);
         cx.context_menu(
             Menu::new("")
                 .action("Open", move |this: &mut App, _, cx| this.open(a.clone(), cx))
                 .action(if read { "Mark as Unread" } else { "Mark as Read" }, move |this: &mut App, _, cx| {
-                    let record = this.store.records.entry(b.clone()).or_default();
-                    record.read = !read;
-                    record.page = 0;
+                    let r = this.store.records.entry(b.clone()).or_default();
+                    (r.read, r.page, r.part) = (!read, 0, 0.0);
                     this.changed(cx);
                 })
                 .separator()
@@ -137,59 +226,944 @@ impl App {
                 }),
         );
     }
+
+    // Opening and closing
+
+    fn ways(&self, path: &Path) -> Ways {
+        let back = self.store.records.get(path).is_some_and(|r| r.back);
+        Ways { single: self.store.single, backwards: back, panels: self.store.panels, strip: self.store.strip }
+    }
+
+    /// Where the user stopped, the bookmarks, and the cover from the shelf.
+    fn known(&self, path: &Path) -> (usize, std::collections::BTreeSet<usize>, Option<Pic>) {
+        let r = self.store.records.get(path).cloned().unwrap_or_default();
+        let cover = self.shelves.covers.get(path).cloned().flatten();
+        let pic = cover.map(|c| Pic { texture: c.texture, size: c.size, paper: c.paper, age: 1.0, rough: true });
+        // A finished comic starts over.
+        (if r.read { 0 } else { r.page }, r.marks, pic)
+    }
+
+    /// Starts to read a comic while the button is still down on its cover.
+    fn touch(&mut self, path: &Path) {
+        if self.reader.show == Stand::Wait && self.reader.path == *path || self.reader.is_open() {
+            return;
+        }
+        let (start, marks, cover) = self.known(path);
+        self.reader.touch(path, self.ways(path), start, marks, cover);
+        self.stop_archive();
+    }
+
+    fn stop_archive(&mut self) {
+        if let Some((_, a)) = self.archive.take() {
+            a.stop();
+        }
+        self.strip.forget();
+    }
+
+    pub fn open(&mut self, path: PathBuf, cx: &mut Cx) {
+        cx.blur();
+        if self.reader.is_open() {
+            if self.reader.path != path {
+                self.follow(path, cx);
+            }
+            return;
+        }
+        // A book that is on its way back turns around.
+        if self.reader.path == path && self.reader.back_open() {
+            return;
+        }
+        self.still = reduce_motion();
+        self.reader.still = self.still;
+        self.touch(&path);
+        let home = self.shelves.home(&path).unwrap_or_else(|| self.beside(false));
+        self.reader.open(Some(home), self.shelves.thick(&path));
+        self.shelves.keys = None;
+        self.shelves.press = None;
+    }
+
+    /// A place outside of the window: below it, or at the side where the next pages are.
+    fn beside(&self, next: bool) -> Place {
+        let f = self.reader.rest_place();
+        let r = &self.reader;
+        if next { Place { x: if r.backwards { -f.w - 60.0 } else { r.w + 60.0 }, ..f } } else { Place { x: (r.w - f.w) / 2.0, y: r.h + 50.0, ..f } }
+    }
+
+    /// Opens another comic while one is on the table. The old one goes away to the side.
+    fn follow(&mut self, path: PathBuf, cx: &mut Cx) {
+        self.keep_place(cx);
+        if self.reader.show == Stand::On && !self.still {
+            let mut way = Glide::default();
+            way.send(1.0, PART, 0.6);
+            let stage = Stage { leaves: Vec::new(), dim: 0.0, rim: 0.0, ..self.reader.stage() };
+            self.parting = Some((stage, way));
+        }
+        let (start, marks, cover) = self.known(&path);
+        self.reader.follow(&path, self.ways(&path), start, marks, cover);
+        self.stop_archive();
+        self.reader.home = Some(self.beside(true)).map(|p| if self.reader.backwards { Place { x: self.reader.w - p.x - p.w, ..p } } else { p });
+        self.reader.thick = 3.0;
+    }
+
+    /// The comic after the open one on the shelf.
+    fn next_comic(&mut self, cx: &mut Cx) {
+        let next = self.shelves.place_of(&self.reader.path).and_then(|n| self.shelves.order().get(n + 1)).cloned();
+        if let Some(path) = next.filter(|_| self.reader.is_open()) {
+            self.follow(path, cx);
+        }
+    }
+
+    pub fn close(&mut self, cx: &mut Cx) {
+        if !self.reader.is_open() {
+            return;
+        }
+        self.keep_place(cx);
+        let path = self.reader.path.clone();
+        if self.shelves.home(&path).is_none()
+            && let Some(n) = self.shelves.place_of(&path)
+        {
+            // Nobody sees the shelf now, so it can be anywhere.
+            self.shelves.reveal(n);
+            let to = self.shelves.roll.end();
+            self.shelves.roll.jump(to);
+        }
+        let home = self.shelves.home(&path).unwrap_or_else(|| self.beside(false));
+        self.reader.close(Some(home));
+        self.shelves.pointer = None;
+        self.scrub = None;
+        cx.blur();
+    }
+
+    /// The way back: from the zoom to the whole book, from the panels to the pages, and then to the
+    /// shelf.
+    fn back(&mut self, cx: &mut Cx) {
+        if !self.reader.back_to_whole() && !self.reader.leave_panels() {
+            self.close(cx);
+        }
+        self.keep_ways(cx);
+    }
+
+    /// A comic that cannot be read.
+    fn refuse(&mut self, id: u64, cx: &mut Cx) {
+        if !self.reader.wants(id) {
+            return;
+        }
+        let title = format!("“{}” can’t be opened", self.title_of(&self.reader.path));
+        if self.reader.show == Stand::On { self.close(cx) } else { self.reader.leave() }
+        cx.alert(Alert::new(&title).button("OK"), &cx.entity(), |_: &mut App, _, _| {});
+    }
+
+    /// Keeps the place in the comic, so that the end of the app loses nothing.
+    fn keep_place(&mut self, cx: &mut Cx) {
+        let r = &self.reader;
+        if r.show != Stand::On || !r.is_open() || r.has_start() || !r.seen || r.count == 0 || r.book.is_held() {
+            return;
+        }
+        let new = Record { page: r.page(), part: r.part(), read: r.at_end(), marks: r.marks.clone(), back: r.backwards };
+        self.put_record(new, cx);
+    }
+
+    fn put_record(&mut self, new: Record, cx: &mut Cx) {
+        if self.store.records.get(&self.reader.path) != Some(&new) {
+            self.store.records.insert(self.reader.path.clone(), new);
+            self.changed(cx);
+        }
+    }
+
+    /// Keeps how the user reads.
+    fn keep_ways(&mut self, cx: &mut Cx) {
+        let (single, panels) = (self.reader.single, self.reader.view.on);
+        if self.reader.is_open() && (self.store.single, self.store.panels) != (single, panels) {
+            (self.store.single, self.store.panels) = (single, panels);
+            self.changed(cx);
+        }
+    }
+
+    pub fn changed(&mut self, cx: &mut Cx) {
+        self.save = Some(cx.after(Duration::from_millis(400), &cx.entity(), |this: &mut App, cx| {
+            let (store, dir) = (this.store.clone(), this.dir.clone());
+            cx.spawn(&cx.entity(), move || store.save(&dir), |_: &mut App, result, _| {
+                if let Err(e) = result {
+                    eprintln!("the library is not saved: {e}");
+                }
+            });
+        }));
+    }
+
+    // What the user does
+
+    /// The time of the event that comes now.
+    fn time(&self, cx: &Cx) -> f64 {
+        let e: Id = cx.current_event();
+        if self.clock.fixed.is_some() {
+            self.now
+        } else if e == NIL {
+            unsafe { CACurrentMediaTime() }
+        } else {
+            unsafe { send(e, sel!("timestamp"), ()) }
+        }
+    }
+
+    fn hand(&mut self, h: Hands, cx: &mut Cx) {
+        self.reader.hands(h);
+        self.keep_ways(cx);
+    }
+
+    pub fn turn(&mut self, on: bool, cx: &mut Cx) {
+        let time = self.time(cx);
+        self.hand(Hands::Turn { on, time }, cx);
+    }
+
+    fn go(&mut self, page: usize, cx: &mut Cx) {
+        let time = self.time(cx);
+        self.hand(Hands::Go { page, time }, cx);
+    }
+
+    fn end(&mut self, last: bool, cx: &mut Cx) {
+        let time = self.time(cx);
+        self.hand(Hands::End { last, time }, cx);
+    }
+
+    /// One page or two, as whole pages.
+    fn set_single(&mut self, single: bool, cx: &mut Cx) {
+        self.reader.leave_panels();
+        if self.reader.is_open() {
+            if self.reader.single != single {
+                self.hand(Hands::Single, cx);
+            }
+            self.keep_ways(cx);
+        } else {
+            (self.store.single, self.store.panels) = (single, false);
+            self.changed(cx);
+        }
+    }
+
+    fn flip_panels(&mut self, cx: &mut Cx) {
+        if self.reader.is_open() {
+            self.hand(Hands::Panels, cx);
+        } else {
+            self.store.panels = !self.store.panels;
+            self.changed(cx);
+        }
+    }
+
+    pub fn flip_mark(&mut self, cx: &mut Cx) {
+        self.reader.flip_mark();
+        let mut r = self.store.records.get(&self.reader.path).cloned().unwrap_or_default();
+        r.marks = self.reader.marks.clone();
+        self.put_record(r, cx);
+    }
+
+    /// To the next or the previous bookmark.
+    fn go_mark(&mut self, on: bool, cx: &mut Cx) {
+        let here = self.reader.pages_of(self.reader.book.spread());
+        let (lo, hi) = (here.iter().min().copied().unwrap_or(0), here.iter().max().copied().unwrap_or(0));
+        let marks = &self.reader.marks;
+        let to = if on { marks.range(hi + 1..).next() } else { marks.range(..lo).next_back() };
+        if let Some(&page) = to {
+            self.go(page, cx);
+        }
+    }
+
+    fn flip_back(&mut self, cx: &mut Cx) {
+        self.reader.flip_direction();
+        let mut r = self.store.records.get(&self.reader.path).cloned().unwrap_or_default();
+        r.back = self.reader.backwards;
+        self.put_record(r, cx);
+    }
+
+    fn near(&mut self, on: bool, cx: &mut Cx) {
+        if self.reader.is_open() { self.hand(Hands::Near(on), cx) } else { self.shelves.grow(if on { 1.15 } else { 1.0 / 1.15 }) }
+    }
+
+    fn whole(&mut self, cx: &mut Cx) {
+        if self.reader.is_open() { self.hand(Hands::Whole, cx) } else { self.shelves.want = store::HIGH }
+    }
+
+    pub fn act(&mut self, key: Key, cx: &mut Cx) {
+        match key {
+            Key::Add => self.pick(cx),
+            Key::Library => self.close(cx),
+            Key::One => self.set_single(true, cx),
+            Key::Two => self.set_single(false, cx),
+            Key::Panels => self.flip_panels(cx),
+            Key::Mark => self.flip_mark(cx),
+        }
+    }
+
+    /// A hand moves along the track of the display: `part` is its place there, and the track goes from
+    /// `x` for `w` points in the window.
+    pub fn scrubs(&mut self, part: f32, x: f32, w: f32, ends: bool, cx: &mut Cx) {
+        if !self.reader.is_open() || self.reader.count < 2 {
+            return;
+        }
+        let part = part.clamp(0.0, 1.0);
+        // From right to left, the track starts at its right side.
+        let on = if self.reader.backwards { 1.0 - part } else { part };
+        let page = (on * (self.reader.count - 1) as f32).round() as usize;
+        if ends {
+            self.scrub = None;
+            self.go(page, cx);
+        } else {
+            self.scrub = Some(Scrub { part, x: x + w * part, page });
+        }
+    }
+
+    /// What the display in the toolbar shows.
+    pub fn display(&self) -> Display {
+        let r = &self.reader;
+        if r.is_open() {
+            let n = r.count;
+            let part = |p: usize| {
+                let k = if n < 2 { 0.0 } else { p as f32 / (n - 1) as f32 };
+                if r.backwards { 1.0 - k } else { k }
+            };
+            let hot = self.strip.hot(r).map(|p| r.label_of(p));
+            let here = match self.scrub {
+                Some(s) => r.label_of(&r.pages_of(r.spread_of(s.page))),
+                None => hot.unwrap_or_else(|| r.numbers()),
+            };
+            let at = if r.at_end() { n.saturating_sub(1) } else { r.page() };
+            return Display {
+                title: self.title_of(&r.path),
+                track: Some(self.scrub.map_or(part(at), |s| s.part)),
+                marks: r.marks.iter().map(|&m| part(m)).collect(),
+                here,
+                count: if n > 0 { n.to_string() } else { String::new() },
+                map: r.panels_here().iter().filter(|_| r.view.on).map(|_| ()).collect(),
+                live: true,
+            };
+        }
+        let chosen = self.shelves.keys.and_then(|n| self.shelves.order().get(n));
+        if let Some(path) = self.shelves.press.as_ref().or(self.shelves.hot()).or(chosen) {
+            let record = self.store.records.get(path).filter(|r| r.is_started());
+            let pages = self.shelves.covers.get(path).and_then(|c| c.as_ref()).map_or(0, |c| c.pages);
+            return Display {
+                title: self.title_of(path),
+                track: record.map(|r| if r.back { 1.0 - r.part } else { r.part }),
+                here: record.map_or(String::new(), |r| (r.page + 1).to_string()),
+                count: if pages > 0 { pages.to_string() } else { String::new() },
+                ..Display::default()
+            };
+        }
+        let title = match self.shelves.order().len() {
+            0 if !self.query.is_empty() => "Not found".into(),
+            0 => "Longbox".into(),
+            1 => "1 comic".into(),
+            n => format!("{n} comics"),
+        };
+        Display { title, ..Display::default() }
+    }
+
+    // The threads
+
+    /// Reads the covers that show and some shelves around them, the ones that show first.
+    fn load_covers(&mut self, cx: &mut Cx) {
+        if self.shelves.order().is_empty() || self.reader.cover_up() >= 1.0 {
+            return;
+        }
+        self.shelves.forget(KEEP);
+        let need = (self.shelves.want * self.scale).min(720.0);
+        for n in self.shelves.visible(0).chain(self.shelves.visible(2)) {
+            if self.loading.len() >= COVERS {
+                return;
+            }
+            let path = &self.shelves.order()[n];
+            let small = |c: &Cover| c.texture.as_ref().is_some_and(|t| (t.h as f32) < need * 0.85);
+            if self.loading.contains(path) || self.shelves.covers.get(path).is_some_and(|c| !c.as_ref().is_some_and(small)) {
+                continue;
+            }
+            let path = path.clone();
+            self.loading.insert(path.clone());
+            let (from, gpu, dir, high) = (path.clone(), self.gpu.clone(), covers::dir(), need * 1.25);
+            cx.spawn(&cx.entity(), move || covers::load(&from, &dir, gpu.as_ref(), high), move |this: &mut App, cover, _| {
+                this.loading.remove(&path);
+                this.shelves.take(&path, cover);
+            });
+        }
+    }
+
+    /// Orders what the reader needs from its files.
+    fn load_pages(&mut self, cx: &mut Cx) {
+        self.reader.need();
+        let id = self.reader.id;
+        for job in std::mem::take(&mut self.reader.reads) {
+            if job == Read::Open {
+                let path = self.reader.path.clone();
+                cx.spawn(&cx.entity(), move || Archive::open(&path).map(Arc::new), move |this: &mut App, a, cx| {
+                    let Some(a) = a else { return this.refuse(id, cx) };
+                    if this.reader.wants(id) {
+                        this.archive = Some((id, a.clone()));
+                        this.reader.opened(id, a.count());
+                    }
+                });
+                continue;
+            }
+            let Some(a) = self.archive.as_ref().filter(|a| a.0 == id).map(|a| a.1.clone()) else { continue };
+            match job {
+                Read::Open => {}
+                Read::Sizes => cx.spawn(&cx.entity(), move || a.sizes(), move |this: &mut App, sizes, _| this.reader.sized(id, sizes)),
+                Read::Page { n, finds } => {
+                    let gpu = self.gpu.clone();
+                    cx.spawn(&cx.entity(), move || read_page(&a, n, gpu.as_ref(), finds), move |this: &mut App, page, cx| {
+                        let (pic, small) = page.map_or((None, None), |(p, s)| (Some(p), s));
+                        this.reader.paged(id, n, pic);
+                        let back = this.reader.backwards;
+                        if let Some(small) = small.filter(|_| this.reader.wants(id)) {
+                            cx.spawn(&cx.entity(), move || panels(&small, back), move |this: &mut App, all, _| this.reader.paneled(id, n, all, back));
+                        }
+                    });
+                }
+            }
+        }
+        let Some((_, a)) = self.archive.as_ref().filter(|a| a.0 == id) else { return };
+        let high = (PAGE * 2.0 * self.scale) as u32;
+        for n in self.strip.wants(&self.reader, THUMBS) {
+            let (a, gpu) = (a.clone(), self.gpu.clone());
+            let work = move || {
+                let bytes = a.read(n)?;
+                let size = picture::size(&bytes)?;
+                let longest = (high as f32 * (size.w as f32 / size.h as f32).max(1.0)) as u32;
+                let p = Picture::read(&bytes, longest)?;
+                gpu?.keep(&p.pixels()?, p.size.w, p.size.h)
+            };
+            cx.spawn(&cx.entity(), work, move |this: &mut App, t, _| this.strip.take(id, n, t));
+        }
+    }
+
+    // Time
+
+    /// Moves all that moves to the time of this picture. True while something moves.
+    fn step(&mut self, cx: &mut Cx) -> bool {
+        let dt = self.dt;
+        self.reader.still = self.still;
+        self.shelves.still = self.still;
+        let ready = self.press.is_some() || self.clock.fixed.is_some();
+        let mut moves = self.reader.step(dt, self.now, ready);
+        if std::mem::take(&mut self.reader.lens.closes) {
+            self.close(cx);
+        }
+        if std::mem::take(&mut self.reader.wants_next) {
+            self.next_comic(cx);
+        }
+        let r = &mut self.reader;
+        // The strip does not come while the book flies.
+        let strip = r.is_open() && r.show == Stand::On && (r.fly.at >= 1.0 || r.follows) && r.lens.is_whole() && (self.strip.is_wanted() || self.store.strip);
+        if (r.foot.goal > 0.0) != strip {
+            let time = r.time(crate::reader::RISE);
+            r.foot.send(if strip { 1.0 } else { 0.0 }, time, crate::reader::PUSH);
+            moves = true;
+        }
+        // A zoomed book keeps its room, so the place below the fingers does not move.
+        if r.is_open() && r.fly.at >= 1.0 && r.lens.is_whole() {
+            r.make_room(strip);
+        }
+        if r.show != Stand::Off {
+            moves |= self.strip.step(dt, r, self.scrub);
+        }
+        if let Some((_, way)) = &mut self.parting {
+            way.step(dt);
+            moves = true;
+            if way.is_done() {
+                self.parting = None;
+            }
+        }
+        let shown = self.reader.show == Stand::On;
+        self.shelves.gone = shown.then(|| (self.reader.path.clone(), 1.0 - smoothstep(0.0, 0.3, self.reader.fly.at)));
+        if self.reader.cover_up() < 1.0 {
+            let records = &self.store.records;
+            moves |= self.shelves.step(dt, |p| records.get(p).cloned());
+        }
+        if self.store.high != self.shelves.want {
+            self.store.high = self.shelves.want;
+            self.changed(cx);
+        }
+        self.keep_place(cx);
+        moves
+    }
+
+    /// The whole picture below the toolbar.
+    pub fn frame(&self) -> Frame {
+        let (px, r) = (self.scale, &self.reader);
+        let up = r.cover_up();
+        let records = &self.store.records;
+        let mut beside = r.stages_beside();
+        if let Some((stage, way)) = &self.parting {
+            // It goes to the side of the pages that are read.
+            let mut s = stage.clone();
+            let far = (r.w * px * 0.5 + s.page_w * 1.4) * way.at;
+            (s.spine, s.axis) = (s.spine - far, s.axis - far);
+            s.tilt = -0.16 * way.at;
+            beside.push(s);
+        }
+        Frame {
+            w: (self.size.w * px).round() as u32,
+            h: (self.size.h * px).round() as u32,
+            scale: px,
+            top: r.top * px,
+            shelf: (up < 1.0).then(|| self.shelves.picture(|p| records.get(p).map_or((0.0, false), |r| (r.part, r.back)))),
+            table: up,
+            book: (r.show == Stand::On).then(|| r.stage()),
+            beside,
+            plates: if r.show == Stand::On { self.strip.plates(r) } else { Vec::new() },
+        }
+    }
+
+    /// Draws the picture, when it is another one than the last.
+    fn paint(&mut self, cx: &mut Cx) {
+        let frame = self.frame();
+        let Some(press) = self.press.as_mut().filter(|_| self.drawn.as_ref() != Some(&frame)) else { return };
+        let Some(sheet) = &self.sheet else { return };
+        let window: Id = cx.ns_window(cx.this_window());
+        // While the user changes the size of the window, all parts of it must come together.
+        let along = window != NIL && unsafe { send::<bool, _>(window, sel!("inLiveResize"), ()) };
+        if press.draw(&frame, sheet, along) {
+            self.drawn = Some(frame);
+        } else {
+            // The display had no free picture.
+            self.moves = true;
+        }
+    }
+
+    /// The picture without a window, for tests: its pixels, and the time of the card.
+    pub fn shot(&mut self) -> Option<(Vec<u8>, f64)> {
+        let frame = self.frame();
+        self.press.as_mut()?.shot(&frame)
+    }
+
+    /// Reads the size and the state of the window.
+    fn measure(&mut self, cx: &mut Cx) {
+        let (size, scale) = (cx.window_size(), cx.scale_factor());
+        // In full screen, the toolbar lies over an open book and comes with the pointer.
+        let top = if cx.is_full_screen() && self.reader.is_open() { 0.0 } else { TOOLBAR };
+        if self.brushed.is_none() || self.scale != scale {
+            self.brushed = Some(chrome::brushed(scale));
+        }
+        let r = &mut self.reader;
+        let new = (size.w, size.h, scale) != (r.w, r.h, r.scale) || r.top != top;
+        (r.w, r.h, r.top, r.scale) = (size.w, size.h, top, scale);
+        if new {
+            r.fit_lens();
+            r.view.jumps = r.view.away;
+        }
+        self.shelves.resize(size.w, size.h, TOOLBAR, scale);
+        (self.size, self.scale) = (size, scale);
+        if !cx.is_headless() && !cx.is_full_screen() {
+            let f = cx.window_frame(cx.this_window());
+            let f = [f.x, f.y, f.w, f.h];
+            if self.store.window != Some(f) && f[2] > 0.0 {
+                self.store.window = Some(f);
+                self.changed(cx);
+            }
+        }
+    }
+
+    /// The seconds between two pictures of the display.
+    fn period(&self, cx: &Cx) -> f64 {
+        let window: Id = cx.ns_window(cx.this_window());
+        if window == NIL {
+            return 1.0 / 60.0;
+        }
+        pool(|| unsafe {
+            let screen: Id = send(window, sel!("screen"), ());
+            let most: isize = if screen == NIL { 60 } else { send(screen, sel!("maximumFramesPerSecond"), ()) };
+            1.0 / most.max(30) as f64
+        })
+    }
+
+    // The layers that take the input. The pictures below them come from the card.
+
+    fn library(&mut self, cx: &mut Cx) -> Node {
+        let mut all = stack()
+            .absolute()
+            .left(0)
+            .right(0)
+            .top(TOOLBAR)
+            .bottom(0)
+            .clip()
+            .on_move(|this: &mut App, e, _| this.shelves.pointer = Some((e.window_pos.x, e.window_pos.y)))
+            .on_hover(|this: &mut App, e, _| {
+                if e.value < 0.5 {
+                    this.shelves.pointer = None;
+                }
+            })
+            .on_wheel(|this: &mut App, e, cx| this.wheel_shelves(e, cx))
+            .on_pinch(|this: &mut App, e, _| this.shelves.grow(1.0 + e.value));
+        for n in self.shelves.visible(0) {
+            let path = &self.shelves.order()[n];
+            let Some(p) = self.shelves.home(path) else { continue };
+            let (a, b, c) = (path.clone(), path.clone(), path.clone());
+            all = all.child(
+                stack()
+                    .key(format!("cover-{}", path.display()))
+                    .absolute()
+                    .left(p.x)
+                    .top(p.y - TOOLBAR)
+                    .w(p.w)
+                    .h(p.h)
+                    .label(self.title_of(path))
+                    .ax_selected(self.shelves.keys == Some(n))
+                    .on_drag(move |this: &mut App, e, cx| {
+                        this.shelves.pointer = Some((e.window_pos.x, e.window_pos.y));
+                        match e.phase {
+                            Phase::Began => {
+                                this.shelves.press = Some(a.clone());
+                                this.shelves.keys = None;
+                                this.touch(&a);
+                            }
+                            Phase::Ended => {
+                                let on = this.shelves.at(e.window_pos.x, e.window_pos.y) == Some(&a);
+                                if this.shelves.press.take().is_some() && on {
+                                    this.acted = this.now;
+                                    this.open(a.clone(), cx);
+                                } else {
+                                    this.reader.untouch();
+                                }
+                            }
+                            _ => {}
+                        }
+                    })
+                    .on_click(move |this: &mut App, _, cx| {
+                        if this.now - this.acted > 0.1 {
+                            this.open(b.clone(), cx);
+                        }
+                    })
+                    .on_right_click(move |this: &mut App, _, cx| this.menu(c.clone(), cx)),
+            );
+        }
+        let knob = self.knob(cx);
+        all.child(knob)
+    }
+
+    /// The knob at the right side of the shelves. It comes when they roll.
+    fn knob(&mut self, _cx: &mut Cx) -> Option<Node> {
+        let r = self.shelves.roll;
+        let view = self.size.h - TOOLBAR;
+        if r.most < 8.0 {
+            return None;
+        }
+        let near = self.shelves.pointer.is_some_and(|(x, _)| x > self.size.w - 26.0);
+        let shows = r.is_moving() || self.over_knob || self.knob.is_some() || near;
+        let on = self.motions.to("knob", if shows { 1.0 } else { 0.0 }, if shows { 24.0 } else { 5.0 });
+        let thick = self.motions.to("knob wide", if self.over_knob || self.knob.is_some() { 1.0 } else { 0.0 }, 22.0);
+        let room = view - 12.0;
+        let long = (room * view / (view + r.most)).max(44.0);
+        let y = 6.0 + (room - long) * (r.at / r.most).clamp(0.0, 1.0);
+        let w = 7.0 + 3.0 * thick;
+        Some(
+            stack()
+                .absolute()
+                .right(0)
+                .top(0)
+                .bottom(0)
+                .w(18)
+                .when(on < 0.1, |n| n.passthrough())
+                .on_hover(|this: &mut App, e, _| this.over_knob = e.value > 0.5)
+                .on_drag(move |this: &mut App, e, _| match e.phase {
+                    Phase::Began => {
+                        // A press beside the knob brings it there.
+                        let on = (y..y + long).contains(&e.pos.y);
+                        this.knob = Some(if on { e.pos.y - y } else { long / 2.0 });
+                        this.roll_to(e.pos.y, room, long);
+                    }
+                    Phase::Ended => this.knob = None,
+                    _ => this.roll_to(e.pos.y, room, long),
+                })
+                .child(
+                    canvas(move |c, b| {
+                        let r = b.w / 2.0;
+                        c.rounded(Rect::new(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0), r + 1.0, rgba(0x00000066));
+                        c.rounded(b, r, rgba(0xf4efe8c4));
+                    })
+                    .absolute()
+                    .right(4)
+                    .top(y)
+                    .w(w)
+                    .h(long)
+                    .opacity(on)
+                    .above_native()
+                    .passthrough(),
+                ),
+        )
+    }
+
+    fn roll_to(&mut self, y: f32, room: f32, long: f32) {
+        if let Some(from) = self.knob {
+            let most = self.shelves.roll.most;
+            self.shelves.roll.jump((y - from - 6.0) / (room - long).max(1.0) * most);
+        }
+    }
+
+    fn wheel_shelves(&mut self, e: &Event, cx: &mut Cx) {
+        let now = self.time(cx);
+        let d = -e.delta.y;
+        if e.mods.cmd {
+            if e.momentum == Phase::None {
+                self.shelves.grow((e.delta.y * if e.precise { 0.008 } else { 0.10 }).exp());
+            }
+            return;
+        }
+        roll(&mut self.shelves.roll, e, d, now, self.dt);
+    }
+
+    fn table(&mut self) -> Node {
+        // The strip is a part of it, so the pointer does not leave the table there.
+        let strip = self.strip_layer();
+        let zoomed = self.reader.lens.zoomed() && !self.reader.view.on;
+        let held = self.reader.hand.is_some_and(|h| h.pans);
+        stack()
+            .key("book")
+            .absolute()
+            .left(0)
+            .right(0)
+            .top(self.reader.top)
+            .bottom(0)
+            .label("Page")
+            .ax_value(self.reader.numbers())
+            .opaque()
+            .cursor(if held {
+                Cursor::Grabbing
+            } else if zoomed {
+                Cursor::Grab
+            } else {
+                Cursor::Arrow
+            })
+            .on_move(|this: &mut App, e, cx| {
+                let (x, y) = (e.window_pos.x, e.window_pos.y);
+                this.strip.point(Some((x, y)), &this.reader);
+                this.wants_bar = cx.is_full_screen() && y < 4.0;
+            })
+            .on_hover(|this: &mut App, e, _| {
+                if e.value < 0.5 {
+                    this.strip.point(None, &this.reader);
+                }
+            })
+            .on_drag(|this: &mut App, e, cx| {
+                let (x, y, time) = (e.window_pos.x, e.window_pos.y, this.time(cx));
+                let h = match e.phase {
+                    Phase::Began => Hands::Down { x, y, time },
+                    Phase::Ended => Hands::Up { time },
+                    Phase::Cancelled => Hands::Stop,
+                    _ => Hands::Move { x, y, time },
+                };
+                this.hand(h, cx);
+            })
+            .on_right_click(|this: &mut App, e, cx| this.hand(Hands::ZoomAt { x: e.window_pos.x, y: e.window_pos.y, by: 0.0 }, cx))
+            .on_pinch(|this: &mut App, e, cx| {
+                let (x, y) = (e.window_pos.x, e.window_pos.y);
+                let h = if e.clicks == 2 { Hands::ZoomAt { x, y, by: 0.0 } } else { Hands::Pinch { x, y, by: e.value, phase: phase_of(e.phase) } };
+                this.hand(h, cx);
+            })
+            .on_wheel(|this: &mut App, e, cx| {
+                let time = this.time(cx);
+                let (x, y) = (e.window_pos.x, e.window_pos.y);
+                let (mut dx, mut dy) = (e.delta.x, e.delta.y);
+                // The strip goes to the side, also when the wheel goes down.
+                if this.strip.hot(&this.reader).is_some() || this.reader.foot.at > 0.5 && this.strip.pointer.is_some_and(|(_, y)| y > this.strip.place(&this.reader).y) {
+                    let d = if dy.abs() > dx.abs() { -dy } else { -dx };
+                    return roll(&mut this.strip.roll, e, d, time, this.dt);
+                }
+                let h = if e.mods.cmd {
+                    if e.momentum != Phase::None {
+                        return;
+                    }
+                    Hands::ZoomAt { x, y, by: if dy == 0.0 { return } else { dy * if e.precise { 0.012 } else { 0.22 } } }
+                } else if !e.precise {
+                    if e.mods.shift && dx == 0.0 {
+                        (dx, dy) = (dy, 0.0);
+                    }
+                    Hands::Wheel { dx, dy, time }
+                } else {
+                    let momentum = e.momentum != Phase::None;
+                    Hands::Swipe { dx, dy, phase: phase_of(if momentum { e.momentum } else { e.phase }), time, momentum }
+                };
+                this.hand(h, cx);
+            })
+            .child(strip)
+    }
+
+    fn strip_layer(&mut self) -> Option<Node> {
+        let r = &self.reader;
+        if r.foot.at < 0.5 {
+            return None;
+        }
+        let p = self.strip.place(r);
+        Some(
+            stack().absolute().left(p.x).top(p.y - r.top).w(p.w).h(p.h).label("Pages").on_press(|this: &mut App, e, cx| {
+                if let Some(page) = this.strip.page_at(e.window_pos.x, e.window_pos.y, &this.reader) {
+                    this.go(page, cx);
+                }
+            })
+            // The book does not get this press.
+            .on_drag(|_: &mut App, _, _| {}),
+        )
+    }
+}
+
+fn phase_of(p: Phase) -> hands::Phase {
+    match p {
+        Phase::Began => hands::Phase::Start,
+        Phase::Ended => hands::Phase::End,
+        Phase::Cancelled => hands::Phase::Stop,
+        _ => hands::Phase::Move,
+    }
+}
+
+/// Gives a step of a wheel or of the fingers to a list. `d` is the way that it goes on.
+fn roll(r: &mut crate::motion::Roll, e: &Event, d: f32, now: f64, dt: f32) {
+    if !e.precise {
+        return r.notch(-d, now);
+    }
+    if e.momentum != Phase::None {
+        return r.coast(d, dt.max(1.0 / 120.0));
+    }
+    match e.phase {
+        Phase::MayBegin | Phase::Began => {
+            r.hold();
+            r.drag(d);
+        }
+        Phase::Ended | Phase::Cancelled => {
+            r.drag(d);
+            r.let_go();
+        }
+        Phase::Changed => r.drag(d),
+        Phase::None => {
+            r.hold();
+            r.drag(d);
+            r.let_go();
+        }
+    }
+}
+
+/// Reads a page for the reader, and the small picture for the panel finder.
+fn read_page(a: &Archive, n: usize, gpu: Option<&Gpu>, finds: bool) -> Option<(Pic, Option<crate::panels::Small>)> {
+    let bytes = a.read(n)?;
+    let size = picture::size(&bytes)?;
+    let Some(gpu) = gpu else { return Some((Pic { size, ..Pic::default() }, None)) };
+    let page = Picture::read(&bytes, size.w.max(size.h))?;
+    let made = gpu.print(&page, finds)?;
+    Some((Pic { texture: Some(made.texture), size: page.size, paper: made.paper, age: 0.0, rough: false }, made.small))
 }
 
 impl View for App {
     fn render(&mut self, cx: &mut Cx) -> Node {
-        self.size = cx.window_size();
+        let period = self.period(cx);
+        self.dt = self.clock.tick(unsafe { CACurrentMediaTime() }, period);
+        self.now = if self.clock.fixed.is_some() { self.now + self.dt as f64 } else { unsafe { CACurrentMediaTime() } };
+        self.measure(cx);
+        self.moves = self.step(cx);
+        self.motions.begin(self.dt, self.still);
+        let awake = cx.is_key_window() || cx.is_headless();
+        self.awake = self.motions.to("awake", if awake { 1.0 } else { 0.0 }, 18.0).clamp(0.0, 1.0);
+
+        // One view for all pictures. It lets the input through to the layers here.
+        if self.sheet.is_none() && !cx.is_headless() {
+            self.sheet = self.gpu.as_ref().and_then(Sheet::new);
+        }
+        let sheet = self.sheet.as_ref().map(|s| unsafe { native::view(s.view()) }.absolute().inset(0).passthrough());
+        let open = self.reader.is_open();
+        let body = if open { self.table() } else { self.library(cx) };
+        let invitation = if open { None } else { self.invitation() };
+        let bar = self.toolbar(if self.reader.follows { 1.0 } else { self.reader.cover_up() * if open || self.reader.show == Stand::On { 1.0 } else { 0.0 } }, cx);
+
         self.load_covers(cx);
         self.load_pages(cx);
-        let body = self.body(cx);
-        let toolbar = self.toolbar(cx);
-        let reading = self.reader.is_some();
-        let across = |by: i64| {
-            move |this: &mut App, e: &Event, cx: &mut Cx| {
-                if this.reader.is_some() { this.turn_key(by as i32, e.repeat, cx) } else { this.move_selection(by, cx) }
-            }
-        };
-        let down = |by: i64| {
-            move |this: &mut App, e: &Event, cx: &mut Cx| match this.reader.is_some() {
-                true => this.turn_key(by as i32, e.repeat, cx),
-                false => this.move_selection(by * this.columns() as i64, cx),
-            }
-        };
+        self.paint(cx);
+        // In a test the time can stand still.
+        if (self.moves || self.motions.is_moving()) && self.clock.fixed != Some(0.0) {
+            cx.next_frame(&cx.entity::<App>());
+        } else {
+            self.clock.rest();
+        }
+
         stack()
             .size_full()
-            .bg(rgb(0x2b2c2e))
-            .on_drop(|this: &mut App, e, cx| this.add(e.paths.iter().cloned().collect(), cx))
-            .on_key("left", across(-1))
-            .on_key("right", across(1))
-            .on_key("up", down(-1))
-            .on_key("down", down(1))
-            .on_key("enter", |this: &mut App, _, cx| {
-                if this.reader.is_none() && this.selected.is_some() {
-                    this.open_selected(cx);
+            .when(!cx.is_headless(), |n| n.bg(rgb(0x1c1512)))
+            .on_drop(|this: &mut App, e, cx| {
+                this.shelves.takes = false;
+                this.add(e.paths.iter().cloned().collect(), cx);
+            })
+            .on_drag_over(|this: &mut App, e, _| {
+                if !e.paths.is_empty() || e.phase == Phase::Ended {
+                    this.shelves.takes = e.phase != Phase::Ended && !this.reader.is_open();
                 }
             })
-            .when(reading, |n| {
-                n.on_key("space", |this: &mut App, e, cx| this.turn_key(1, e.repeat, cx))
-                    .on_key("shift-space", |this: &mut App, e, cx| this.turn_key(-1, e.repeat, cx))
-                    .on_key("pagedown", |this: &mut App, e, cx| this.turn_key(1, e.repeat, cx))
-                    .on_key("pageup", |this: &mut App, e, cx| this.turn_key(-1, e.repeat, cx))
-                    .on_key("home", |this: &mut App, _, cx| this.go_to(0, cx))
-                    .on_key("end", |this: &mut App, _, cx| this.scrub(1.0, cx))
-                    .on_key("escape", |this: &mut App, _, cx| {
-                        if this.reader.as_ref().is_some_and(|r| r.zoom > 1.0) { this.zoom_to(1.0) } else { this.close(cx) }
-                    })
+            .on_key("left", |this: &mut App, _, cx| this.arrow(-1, false, cx))
+            .on_key("right", |this: &mut App, _, cx| this.arrow(1, false, cx))
+            .on_key("up", |this: &mut App, _, cx| this.arrow(-1, true, cx))
+            .on_key("down", |this: &mut App, _, cx| this.arrow(1, true, cx))
+            .on_key("pageup", |this: &mut App, _, cx| this.page_key(false, cx))
+            .on_key("pagedown", |this: &mut App, _, cx| this.page_key(true, cx))
+            .on_key("home", |this: &mut App, _, cx| this.end_key(false, cx))
+            .on_key("end", |this: &mut App, _, cx| this.end_key(true, cx))
+            .on_key("space", |this: &mut App, _, cx| if this.reader.is_open() { this.turn(true, cx) } else { this.enter(cx) })
+            .on_key("shift-space", |this: &mut App, _, cx| this.turn(false, cx))
+            .on_key("enter", |this: &mut App, _, cx| this.enter(cx))
+            .on_key("escape", |this: &mut App, e, cx| {
+                // A long press is one press: it does not close the book too.
+                if this.reader.is_open() && !e.repeat {
+                    this.back(cx);
+                } else if !this.reader.is_open() {
+                    this.shelves.keys = None;
+                    this.set_query(String::new(), cx);
+                }
             })
+            .on_any_key(|this: &mut App, e, cx| {
+                // Letters start a search.
+                let types = !e.text.is_empty() && e.text.chars().all(|c| !c.is_control()) && !e.mods.cmd && !e.mods.ctrl;
+                if types && !this.reader.is_open() && !this.comics.is_empty() {
+                    let query = format!("{}{}", this.query, e.text);
+                    let n = query.len();
+                    this.set_query(query, cx);
+                    cx.focus_range("search", n..n);
+                }
+            })
+            .child(sheet)
             .child(body)
-            .child(toolbar)
+            .child(invitation)
+            .child(bar)
+    }
+}
+
+impl App {
+    fn enter(&mut self, cx: &mut Cx) {
+        if !self.reader.is_open() && self.shelves.keys.is_some() {
+            self.open_chosen(cx);
+        }
+    }
+
+    fn arrow(&mut self, way: i64, down: bool, cx: &mut Cx) {
+        if self.reader.is_open() {
+            // With pages from right to left, the left arrow goes on.
+            let on = (way > 0) != (self.reader.backwards && !down);
+            self.turn(on, cx);
+        } else {
+            self.shelves.choose(if down { way * self.shelves.columns() as i64 } else { way });
+        }
+    }
+
+    fn page_key(&mut self, on: bool, cx: &mut Cx) {
+        if self.reader.is_open() {
+            self.turn(on, cx);
+        } else {
+            let r = &mut self.shelves.roll;
+            let to = r.end() + if on { 0.85 } else { -0.85 } * r.view;
+            r.go(to);
+        }
+    }
+
+    fn end_key(&mut self, last: bool, cx: &mut Cx) {
+        if self.reader.is_open() {
+            self.end(last, cx);
+        } else {
+            let r = &mut self.shelves.roll;
+            r.go(if last { r.most } else { 0.0 });
+        }
     }
 }
 
 fn menus(app: &Entity<App>, _cx: &mut Cx) -> Vec<Menu> {
-    let reading = |a: &App| a.reader.is_some();
-    let library = |a: &App| a.reader.is_none();
+    let reading = |a: &App| a.reader.is_open();
+    let library = |a: &App| !a.reader.is_open();
     vec![
         Menu::app(),
         Menu::new("File")
@@ -203,44 +1177,75 @@ fn menus(app: &Entity<App>, _cx: &mut Cx) -> Vec<Menu> {
             .enabled(app, library),
         Menu::new("View")
             .item("Single Page", "cmd-1", app, |this: &mut App, _, cx| this.set_single(true, cx))
-            .checked(app, |a: &App| a.store.single)
+            .checked(app, |a: &App| a.store.single && !a.store.panels)
             .item("Two Pages", "cmd-2", app, |this: &mut App, _, cx| this.set_single(false, cx))
-            .checked(app, |a: &App| !a.store.single)
+            .checked(app, |a: &App| !a.store.single && !a.store.panels)
+            .item("Panel by Panel", "cmd-3", app, |this: &mut App, _, cx| this.flip_panels(cx))
+            .checked(app, |a: &App| a.store.panels)
             .separator()
-            .item("Actual Size", "cmd-0", app, |this: &mut App, _, _| this.zoom_to(1.0))
+            .item("Right to Left", "", app, |this: &mut App, _, cx| this.flip_back(cx))
+            .checked(app, |a: &App| a.reader.is_open() && a.reader.backwards)
             .enabled(app, reading)
-            .item("Zoom In", "cmd-=", app, |this: &mut App, _, _| this.zoom_by(1.25))
-            .enabled(app, reading)
-            .item("Zoom Out", "cmd--", app, |this: &mut App, _, _| this.zoom_by(0.8))
-            .enabled(app, reading)
+            .item("Page Strip", "cmd-t", app, |this: &mut App, _, cx| {
+                this.store.strip = !this.store.strip;
+                this.changed(cx);
+            })
+            .checked(app, |a: &App| a.store.strip)
+            .separator()
+            .item("Actual Size", "cmd-0", app, |this: &mut App, _, cx| this.whole(cx))
+            .item("Zoom In", "cmd-=", app, |this: &mut App, _, cx| this.near(true, cx))
+            .item("Zoom Out", "cmd--", app, |this: &mut App, _, cx| this.near(false, cx))
             .separator()
             .item("Enter Full Screen", "ctrl-cmd-f", app, |_: &mut App, _, cx| {
                 let window = cx.this_window();
                 cx.toggle_full_screen(window);
             }),
         Menu::new("Go")
-            .item("Next Page", "", app, |this: &mut App, _, cx| this.turn(1, cx))
+            .item("Next", "", app, |this: &mut App, _, cx| this.turn(true, cx))
             .enabled(app, reading)
-            .item("Previous Page", "", app, |this: &mut App, _, cx| this.turn(-1, cx))
+            .item("Previous", "", app, |this: &mut App, _, cx| this.turn(false, cx))
+            .enabled(app, reading)
+            .item("First Page", "", app, |this: &mut App, _, cx| this.end(false, cx))
+            .enabled(app, reading)
+            .item("Last Page", "", app, |this: &mut App, _, cx| this.end(true, cx))
             .enabled(app, reading)
             .separator()
-            .item("Bookmark", "cmd-d", app, |this: &mut App, _, cx| this.toggle_mark(cx))
-            .checked(app, App::marked)
+            .item("Bookmark", "cmd-d", app, |this: &mut App, _, cx| this.flip_mark(cx))
+            .checked(app, |a: &App| a.reader.has_mark())
+            .enabled(app, reading)
+            .item("Next Bookmark", "alt-cmd-right", app, |this: &mut App, _, cx| this.go_mark(true, cx))
+            .enabled(app, |a: &App| a.reader.is_open() && !a.reader.marks.is_empty())
+            .item("Previous Bookmark", "alt-cmd-left", app, |this: &mut App, _, cx| this.go_mark(false, cx))
+            .enabled(app, |a: &App| a.reader.is_open() && !a.reader.marks.is_empty())
+            .separator()
+            .item("Next Comic", "cmd-]", app, |this: &mut App, _, cx| this.next_comic(cx))
             .enabled(app, reading),
         Menu::window(),
     ]
 }
 
 pub fn setup(cx: &mut Cx) -> Entity<App> {
-    let app = cx.new(App::new(store::dir()));
+    let early = EARLY.lock().unwrap().take();
+    let press = match early {
+        Some(work) => work.join().ok().flatten(),
+        None if cx.is_headless() && std::env::var_os("LONGBOX_DRAWS").is_none() => None,
+        None => Gpu::new().and_then(Press::new),
+    };
+    let app = cx.new(App::new(store::dir(), press));
     cx.menus_from(&app, menus);
-    let window = Window::new("Longbox")
-        .size(1100, 760)
-        .min_size(720, 480)
-        .transparent_titlebar()
-        .traffic_lights(16.0, (TOOLBAR - 14.0) / 2.0);
+    let mut window = Window::new("Longbox").min_size(720.0, 480.0).transparent_titlebar().traffic_lights(18.0, (TOOLBAR - 14.0) / 2.0);
+    if cx.is_headless() {
+        // A test lays the pictures of the card below this window.
+        window = window.transparent();
+    }
+    window = match app.read(cx).store.window.filter(|f| on_a_screen(*f)) {
+        Some([x, y, w, h]) => window.position(x, y).size(w, h),
+        None => window.size(1180, 800),
+    };
     cx.window(window, app);
     app.update(cx, |this, cx| this.scan(cx));
+    let old = covers::dir();
+    cx.spawn_app(move || covers::trim(&old), |_, _| {});
     // Folders may have changed while another app was in front.
     cx.on_activate(&app, |this: &mut App, cx| {
         this.still = reduce_motion();
@@ -251,11 +1256,12 @@ pub fn setup(cx: &mut Cx) -> Entity<App> {
         this.pending = paths.iter().find(|p| store::is_comic(p)).cloned();
         this.add(paths, cx);
     });
-    cx.on_quit(&app, |this: &mut App, _| {
+    cx.on_quit(&app, |this: &mut App, cx| {
+        this.keep_place(cx);
         if this.save.is_some()
             && let Err(e) = this.store.save(&this.dir)
         {
-            eprintln!("library not saved: {e}");
+            eprintln!("the library is not saved: {e}");
         }
     });
     app
@@ -277,22 +1283,28 @@ fn file_path(url: &str) -> Option<PathBuf> {
     Some(std::ffi::OsString::from_vec(out).into())
 }
 
+/// Whether the toolbar of a window at this place is on one of the displays. `f` counts from the upper
+/// left corner of the main one.
+fn on_a_screen([x, y, w, _]: [f32; 4]) -> bool {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Area([f64; 4]);
+    pool(|| unsafe {
+        let all: Id = send(class(c"NSScreen"), sel!("screens"), ());
+        let n: usize = send(all, sel!("count"), ());
+        let areas: Vec<[f64; 4]> = (0..n).map(|i| send::<Area, _>(send::<Id, _>(all, sel!("objectAtIndex:"), (i,)), sel!("frame"), ()).0).collect();
+        let Some(main) = areas.first().copied() else { return false };
+        let (mid, top) = ((x + w / 2.0) as f64, main[3] - (y as f64 + 20.0));
+        areas.iter().any(|a| (a[0]..a[0] + a[2]).contains(&mid) && (a[1]..a[1] + a[3]).contains(&top))
+    })
+}
+
 /// System Settings > Accessibility > Motion > Reduce motion.
 fn reduce_motion() -> bool {
-    use std::ffi::{CStr, c_char, c_void};
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
-        fn sel_registerName(name: *const c_char) -> *mut c_void;
-        fn objc_msgSend();
-    }
-    let sel = |s: &CStr| unsafe { sel_registerName(s.as_ptr()) };
-    unsafe {
-        let object: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
-        let flag: extern "C" fn(*mut c_void, *mut c_void) -> bool = std::mem::transmute(objc_msgSend as *const ());
-        let workspace = object(objc_getClass(c"NSWorkspace".as_ptr()), sel(c"sharedWorkspace"));
-        flag(workspace, sel(c"accessibilityDisplayShouldReduceMotion"))
-    }
+    pool(|| unsafe {
+        let workspace: Id = send(class(c"NSWorkspace"), sel!("sharedWorkspace"), ());
+        send(workspace, sel!("accessibilityDisplayShouldReduceMotion"), ())
+    })
 }
 
 #[cfg(test)]

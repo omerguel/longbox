@@ -9,6 +9,7 @@ use crate::panels::Panel;
 use crate::press::{PAPER, Roll, Shown, Stage, Texture};
 use crate::turn::{Book, Fold, TURN};
 use crate::view::View;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
@@ -89,6 +90,8 @@ pub struct Reader {
     /// How many pages there are, when that is known.
     pub count: usize,
     pub(crate) sizes: Vec<Size>,
+    /// The form of most pages, or 0 when it must be found again.
+    form: Cell<f32>,
     /// Whether the sizes have come, and whether the leaves have them.
     sized: bool,
     pub(crate) known: bool,
@@ -298,6 +301,7 @@ impl Reader {
         }
         self.count = count;
         self.sizes.resize(count, Size::default());
+        self.form.set(0.0);
         self.start = self.start.min(count - 1);
         self.marks.retain(|&m| m < count);
         self.reads.push(Read::Sizes);
@@ -311,6 +315,7 @@ impl Reader {
             return;
         }
         self.sizes = sizes;
+        self.form.set(0.0);
         self.sized = true;
         self.fresh = true;
     }
@@ -335,6 +340,7 @@ impl Reader {
         }
         if let Some(s) = self.sizes.get_mut(n).filter(|s| !self.known || s.w == 0) {
             *s = p.size;
+            self.form.set(0.0);
         }
         self.sheets.insert(n, Sheet::Ready(p));
         if n == 0 && !self.known {
@@ -456,6 +462,13 @@ impl Reader {
 
     /// The height of a page with the width 1. Most pages of a comic have the same form.
     fn form(&self) -> f32 {
+        if self.form.get() == 0.0 {
+            self.form.set(self.middle_form());
+        }
+        self.form.get()
+    }
+
+    fn middle_form(&self) -> f32 {
         let tall = self.sizes.iter().filter(|z| z.w > 0 && !z.is_wide()).map(|z| z.h as f32 / z.w as f32);
         let mut all: Vec<f32> = tall.collect();
         if all.is_empty() {
@@ -746,6 +759,11 @@ impl Reader {
         self.redo.retain(|p| self.sheets.contains_key(p));
     }
 
+    /// Whether no thread works for this comic.
+    pub fn is_quiet(&self) -> bool {
+        self.asked == 0 && self.reads.is_empty()
+    }
+
     /// Whether the pages that show are there, for tests and pictures.
     pub fn is_ready(&self) -> bool {
         self.known && !self.has_start() && self.has_spread(self.book.spread()) && self.asked == 0
@@ -840,6 +858,7 @@ impl Reader {
             dim,
             rim,
             back: self.backwards,
+            gloss: if self.follows { 0.0 } else { 1.0 - smoothstep(0.0, 0.35, q) },
             left: left.map(|_| self.shown(left, false, form)),
             right: right.map(|_| self.shown(right, true, form)),
             leaves,
